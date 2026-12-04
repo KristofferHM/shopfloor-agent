@@ -101,5 +101,8 @@ Label: fault `F03` (mixer_blade_wear, MX-02), defect `D02`. Chain:
 - `erp_order` exists with its constraints (approval by a different identity) but holds no rows;
   the approval-gated write tool is Phase 2 and was not started.
 - No `eval-runs/` entry: Phase 1 has no model to evaluate; its exit criteria are the tests above.
-- Determinism was checked on Windows only. Noise uses only exact IEEE arithmetic so the pinned
-  digest should hold on Linux; CI on ubuntu-latest is the first check of that.
+- Determinism holds across platforms: the digest was pinned on Windows and the same test passes in
+  CI on ubuntu-latest (Python 3.12.16, run 47383478403, `239 passed`). Noise uses only exact IEEE
+  arithmetic, which is why.
+- The first CI run (47383272785) failed at set-up: `astral-sh/setup-uv@v10` does not exist as a
+  tag. Pinned to `v10.4.2` in a follow-up commit.
