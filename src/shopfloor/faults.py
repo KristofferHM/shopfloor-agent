@@ -337,6 +337,23 @@ class InjectedFaults(FaultPlan):
         p = next(p for p in plant.params_by_step[s.step_id] if p.parameter == parameter)
         return abs(p.actual - p.setpoint)
 
+    # ------------------------------------------------------------ notifications
+    def after_tests(self, plant: Plant) -> None:
+        from shopfloor.notifications import compose  # noqa: PLC0415 - imports this module
+
+        self.drafts = compose(plant, self)
+        for d in self.drafts:
+            d.lot.status = "quarantine"
+            plant.notifications.append(
+                {
+                    "notification_id": d.notification_id,
+                    "source": d.source,
+                    "lot_id": d.lot.lot_id,
+                    "reported_at": d.reported_at,
+                    "text": d.text,
+                }
+            )
+
     # ------------------------------------------------------------- ground truth
     def write_ground_truth(self, plant: Plant, conn: sqlite3.Connection) -> None:
         conn.executemany(
@@ -367,4 +384,25 @@ class InjectedFaults(FaultPlan):
         conn.executemany(
             "INSERT INTO exposed_lot VALUES (?, ?)",
             [(f.fault_id, lot_id) for f in self.faults.values() for lot_id in f.exposed],
+        )
+        drafts = getattr(self, "drafts", [])
+        conn.executemany(
+            "INSERT INTO notification_label VALUES (?, ?, ?, ?)",
+            [
+                (
+                    d.notification_id,
+                    "fault" if d.fault_id else "no_findable_cause",
+                    d.fault_id,
+                    d.defect_code if d.fault_id else None,
+                )
+                for d in drafts
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO notification_chain VALUES (?, ?, ?, ?, ?)",
+            [
+                (d.notification_id, hop, table, key, note)
+                for d in drafts
+                for hop, (table, key, note) in enumerate(d.chain, start=1)
+            ],
         )

@@ -172,6 +172,9 @@ class FaultPlan:
     def after_schedule(self, plant: Plant) -> None:
         return None
 
+    def after_tests(self, plant: Plant) -> None:
+        return None
+
     def test_effect(self, plant: Plant, lot: Lot, prop: cat.TestProperty, value: float) -> float:
         return value
 
@@ -612,10 +615,11 @@ class Plant:
         for lot in self.lots.values():
             remaining = round(lot.quantity - consumed.get(lot.lot_id, 0.0), 3)
             if lot.kind in {"pad", "kit"}:
+                # Shipping happened before any complaint, so it does not depend on status.
                 age = (SNAPSHOT - lot.created_at).days
-                if age > SHIPPED_AFTER_DAYS and lot.status == "released":
+                if age > SHIPPED_AFTER_DAYS:
                     remaining = 0.0
-                elif lot.status == "released":
+                else:
                     remaining = float(math.floor(remaining * (0.3 + 0.7 * rng.random())))
             if remaining < 1.0:
                 continue
@@ -636,13 +640,9 @@ class Plant:
         self.maintenance_log()
         self.plan.after_schedule(self)
         self.test_lots()
-        self.after_tests()
+        self.plan.after_tests(self)
         self.take_inventory()
         return self
-
-    def after_tests(self) -> None:
-        """Hook for notifications; the base plant writes none."""
-        return None
 
 
 # ---------------------------------------------------------------------- writers
