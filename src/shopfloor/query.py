@@ -76,8 +76,9 @@ class PlantQuery:
 
     def _lot(self, lot_id: str) -> sqlite3.Row:
         row = self._one(
-            "SELECT l.lot_id, l.material_id, m.name AS material_name, m.material_type, l.site_code, "
-            "l.quantity, l.unit, l.status, l.created_at, l.supplier_id, l.production_order_id "
+            "SELECT l.lot_id, l.material_id, m.name AS material_name, m.material_type, "
+            "l.site_code, l.quantity, l.unit, l.status, l.created_at, l.supplier_id, "
+            "l.production_order_id "
             "FROM material_lot l JOIN material m USING (material_id) WHERE l.lot_id = ?",
             (lot_id,),
         )
@@ -201,7 +202,8 @@ class PlantQuery:
             "SELECT t.result_id, t.property, t.value, t.unit, t.test_method, t.instrument_id, "
             "t.tested_at, s.spec_id, s.min_value, s.max_value "
             "FROM test_result t JOIN material_lot l USING (lot_id) "
-            "LEFT JOIN specification s ON s.material_id = l.material_id AND s.property = t.property "
+            "LEFT JOIN specification s "
+            "ON s.material_id = l.material_id AND s.property = t.property "
             "WHERE t.lot_id = ? ORDER BY t.tested_at, t.property",
             (lot_id,),
         )
@@ -376,7 +378,8 @@ class PlantQuery:
         if created_after is not None:
             if not _DATE_RE.match(created_after):
                 raise QueryError(
-                    f"created_after must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS, not {created_after!r}"
+                    "created_after must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS, "
+                    f"not {created_after!r}"
                 )
             try:
                 datetime.fromisoformat(created_after)
