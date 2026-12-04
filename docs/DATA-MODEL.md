@@ -13,10 +13,10 @@ Enterprise   Frostline Thermal (fictional)
 │  ├─ Area   Forming       — casting line CL-01, calender CA-01, dispenser fill line FL-01
 │  ├─ Area   Curing        — tunnel ovens OV-01..02
 │  └─ Area   QC lab        — thermal tester, durometer, thickness gauge, tensile frame, rheometer
-└─ Site      (second site) — converting: slitting SL-01, die-cutting DC-01..02, liner lamination LM-01
+└─ Site      SHA  Shanghai    — converting: slitting SL-01, die-cutting DC-01..02, liner lamination LM-01
 ```
 
-## Products (proposal: two families)
+## Products (two families)
 
 | Family | Route | Key properties |
 |---|---|---|

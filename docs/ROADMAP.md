@@ -11,8 +11,7 @@ prices before renting and record the actual cost in the phase report.
 ## Phase 0 — Specification (this commit)
 
 - README, roadmap, data model, evaluation plan, ADR-0001.
-- **Exit:** the owner has reviewed and approved the spec; open questions below are answered or
-  explicitly deferred.
+- **Exit:** the owner has reviewed and approved the spec. Done; decisions are listed at the end.
 
 ## Phase 1 — Plant model and synthetic data
 
@@ -77,11 +76,10 @@ prices before renting and record the actual cost in the phase report.
 
 ---
 
-## Open questions for the owner
+## Decisions from the spec review
 
-1. Repository public from the start, or private until Phase 2?
-2. Licence (MIT like other projects, or none until public)?
-3. Which TIM product families to model: gap pads, dispensable gap fillers, thermal greases, phase-change
-   materials? Proposal: gap pads and gap fillers only (two process routes are enough).
-4. Site layout: proposal is Gothenburg (compounding and casting) and a second site for converting
-   (die-cutting, slitting, liners).
+1. Repository is public from the start, so recruiters and reviewers can follow it phase by phase.
+2. Licence: MIT.
+3. Product families: gap pads and dispensable gap fillers only.
+4. Sites: Gothenburg, Sweden (compounding, forming, curing, QC lab) and Shanghai, China (converting:
+   slitting, die-cutting, liner lamination).

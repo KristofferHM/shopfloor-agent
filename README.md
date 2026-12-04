@@ -9,7 +9,7 @@ and production orders. Every write to the (simulated) ERP needs a human approval
 guardrails, and every decision leaves an explanation behind.
 
 The plant is fictional: **Frostline Thermal**, a maker of thermal interface materials (TIMs) with two
-sites. All data is synthetic and generated from public, textbook-level process knowledge. No
+sites, Gothenburg (Sweden) and Shanghai (China), making gap pads and dispensable gap fillers. All data is synthetic and generated from public, textbook-level process knowledge. No
 formulation, customer or production data from any real company is used.
 
 ## Why this project
@@ -80,4 +80,4 @@ defect notification
 
 ## Licence
 
-To be decided before the repository is made public.
+MIT, see `LICENSE`.
