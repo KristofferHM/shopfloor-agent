@@ -5,7 +5,12 @@ description = "Defect-notification triage agent for a fictional TIM plant (synth
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "mcp>=2.3.0",
+    "uvicorn>=0.55.0",
+]
 
 [dependency-groups]
 dev = [
