@@ -17,10 +17,12 @@ def test_cli_writes_both_databases(tmp_path: Path, capsys: pytest.CaptureFixture
 
 
 def test_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
-    generate(7, tmp_path)
+    (tmp_path / "plant.db").write_bytes(b"not a database")
     with pytest.raises(FileExistsError):
         generate(7, tmp_path)
+    assert (tmp_path / "plant.db").read_bytes() == b"not a database"
     generate(7, tmp_path, force=True)
+    assert connect(tmp_path / "plant.db").execute("SELECT count(*) FROM site").fetchone()[0] == 2
 
 
 def test_volumes(dataset: tuple[Path, Path]) -> None:

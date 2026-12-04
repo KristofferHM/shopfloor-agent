@@ -829,7 +829,9 @@ def write_ground_truth(plant: Plant, path: Path) -> None:
 
 
 def make_plant(seed: int) -> Plant:
-    return Plant(seed).build()
+    from shopfloor.faults import InjectedFaults  # noqa: PLC0415 - faults imports this module
+
+    return Plant(seed, InjectedFaults()).build()
 
 
 def generate(seed: int, out: Path, *, force: bool = False) -> tuple[Plant, Path, Path]:
