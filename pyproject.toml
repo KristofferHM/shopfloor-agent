@@ -43,3 +43,8 @@ quote-style = "double"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.uv]
+# fastapi 0.165.1 calls opentelemetry's get_logger(name, version, provider) positionally;
+# opentelemetry-api 1.46.0 made version keyword-only and every request raises TypeError.
+constraint-dependencies = ["opentelemetry-api<1.46"]
