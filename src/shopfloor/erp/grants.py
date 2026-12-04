@@ -39,11 +39,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from shopfloor.erp.decisions import Authorized, GrantRule, OrderRule, Refusal
+from shopfloor.erp.decisions import AGENT_IDENTITY, Authorized, GrantRule, OrderRule, Refusal
 
 KEY_ENV = "SHOPFLOOR_GRANT_KEY"
 MIN_KEY_LENGTH = 32
-AGENT_IDENTITY = "shopfloor-agent"
 VERSION = "v1"
 MAX_TTL_SECONDS = 24 * 3600
 FIELDS = ("expires_at", "issuer", "material_id", "max_quantity", "nonce", "subject")

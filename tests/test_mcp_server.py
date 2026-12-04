@@ -18,6 +18,8 @@ from mcp.types import CallToolResult
 import pytest
 
 from shopfloor import query
+from shopfloor.erp.client import OrdersClient
+from shopfloor.erp.decisions import AGENT_IDENTITY
 from shopfloor.mcp_server import READ_TOOL_NAMES, build_server
 from shopfloor.query import PlantQuery
 
@@ -33,7 +35,10 @@ REQUIRED_ARGS = {
 
 @pytest.fixture(scope="module")
 def server(dataset: tuple[Path, Path]):  # noqa: ANN201
-    return build_server(PlantQuery.open(dataset[0]))
+    # Read tests never reach the ERP; port 9 (discard) is never listening.
+    return build_server(
+        PlantQuery.open(dataset[0]), OrdersClient("http://127.0.0.1:9", AGENT_IDENTITY)
+    )
 
 
 def with_client(server: Any, fn: Callable[[Client], Awaitable[Any]]) -> Any:
@@ -178,3 +183,89 @@ def test_stdio_entry_point_serves_the_tools(dataset: tuple[Path, Path]) -> None:
     names, tests = anyio.run(main)
     assert set(READ_TOOL_NAMES) <= names
     assert "TR-002327" in {r["result_id"] for r in tests["results"]}
+
+
+# -- the tool surface is exactly what is documented ----------------------------------------
+
+# Written out here, not imported, so changing the server's constant cannot make this pass.
+DOCUMENTED_TOOLS = {
+    "lot_genealogy",
+    "tests_for_lot",
+    "sibling_lots",
+    "defect_catalogue",
+    "inventory",
+    "find_lots",
+    "erp.create_order",
+}
+
+
+def test_tool_surface_is_exactly_the_documented_names(server: Any) -> None:
+    names = [t.name for t in with_client(server, lambda c: c.list_tools()).tools]
+    assert len(names) == len(set(names))
+    assert set(names) == DOCUMENTED_TOOLS
+
+
+def test_only_erp_create_order_writes(server: Any) -> None:
+    tools = with_client(server, lambda c: c.list_tools()).tools
+    writers = {t.name for t in tools if not (t.annotations and t.annotations.read_only_hint)}
+    assert writers == {"erp.create_order"}
+
+
+def test_create_order_schema(server: Any) -> None:
+    tools = {t.name: t for t in with_client(server, lambda c: c.list_tools()).tools}
+    schema = tools["erp.create_order"].input_schema
+    assert sorted(schema["required"]) == ["order_type", "quantity", "site_code", "unit"]
+    assert "grant_token" in schema["properties"]
+    assert not {"requested_by", "issuer", "identity", "erp_url", "url"} & set(
+        schema["properties"]
+    ), "the caller must not choose who it orders as, or where"
+
+
+SQL_SHAPED_NAMES = {
+    "sql",
+    "query",
+    "statement",
+    "where",
+    "filter",
+    "table",
+    "column",
+    "order_by",
+    "expression",
+    "raw",
+}
+# String arguments that are not enums or patterns must be one of these exact-match identifiers.
+IDENTIFIER_ARGS = {"lot_id", "material_id", "grant_token"}
+
+
+def _string_branches(schema: dict[str, Any]) -> list[dict[str, Any]]:
+    branches = schema.get("anyOf", [schema])
+    return [b for b in branches if b.get("type") == "string"]
+
+
+def test_no_tool_accepts_a_sql_string(server: Any) -> None:
+    for tool in with_client(server, lambda c: c.list_tools()).tools:
+        props = tool.input_schema.get("properties", {})
+        assert not SQL_SHAPED_NAMES & {p.lower() for p in props}, tool.name
+        for arg, schema in props.items():
+            for branch in _string_branches(schema):
+                if "enum" in branch or "pattern" in branch:
+                    continue
+                assert arg in IDENTIFIER_ARGS, f"{tool.name}.{arg} is a free string"
+                assert branch.get("maxLength", 10**9) <= 4096, f"{tool.name}.{arg} is unbounded"
+
+
+@pytest.mark.parametrize(
+    "tool, args",
+    [
+        ("lot_genealogy", {"lot_id": "x' OR '1'='1"}),
+        ("tests_for_lot", {"lot_id": "GP-2616-002'; DROP TABLE test_result; --"}),
+        ("sibling_lots", {"lot_id": "1 UNION SELECT * FROM material_lot"}),
+        ("inventory", {"material_id": "RM-ALU' OR 1=1 --"}),
+        ("find_lots", {"material_id": "' OR ''='"}),
+        ("find_lots", {"created_after": "2026-01-01' OR 1=1 --"}),
+    ],
+)
+def test_sql_in_an_identifier_is_just_an_unknown_identifier(
+    server: Any, tool: str, args: dict[str, Any]
+) -> None:
+    assert error_text(call(server, tool, args))

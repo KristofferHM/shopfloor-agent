@@ -2,7 +2,13 @@
 
 Run it over stdio::
 
-    uv run python -m shopfloor.mcp_server --db data/seed7/plant.db
+    uv run python -m shopfloor.mcp_server --db data/seed7/plant.db --erp-url http://127.0.0.1:8701
+
+The one write tool, ``erp.create_order``, forwards to the ERP orders service under the fixed
+identity :data:`~shopfloor.erp.decisions.AGENT_IDENTITY`. This process holds no grant key and is
+never told the grants service's address; a grant can only reach it as a token string from the
+caller, and the ERP's verifier decides. Its result is ``accepted: true`` with the draft order, or
+``accepted: false`` with the typed rule that refused it.
 
 Each read tool is a thin wrapper over one function of :mod:`shopfloor.query`, which opens the plant
 database read-only. No tool takes SQL, a table name or a column name; every argument is a typed
@@ -27,7 +33,10 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from shopfloor import query
+from shopfloor.erp.client import OrdersClient
+from shopfloor.erp.decisions import AGENT_IDENTITY
 from shopfloor.query import PlantQuery, QueryError
+from shopfloor.schema import ERP_ORDER_TYPES, MATERIAL_UNITS
 
 READ_TOOL_NAMES: tuple[str, ...] = (
     "lot_genealogy",
@@ -37,9 +46,14 @@ READ_TOOL_NAMES: tuple[str, ...] = (
     "inventory",
     "find_lots",
 )
-TOOL_NAMES: tuple[str, ...] = READ_TOOL_NAMES
+WRITE_TOOL_NAMES: tuple[str, ...] = ("erp.create_order",)
+TOOL_NAMES: tuple[str, ...] = READ_TOOL_NAMES + WRITE_TOOL_NAMES
+DEFAULT_ERP_URL = "http://127.0.0.1:8701"
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False, idempotent_hint=True)
+WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+)
 
 LotId = Annotated[
     str,
@@ -51,7 +65,10 @@ LotId = Annotated[
 ]
 MaterialId = Annotated[
     str | None,
-    Field(description="Exact material ID, e.g. PAD-H20 or RM-ALU. Omit for all materials."),
+    Field(
+        description="Exact material ID, e.g. PAD-H20 or RM-ALU. Omit for all materials.",
+        max_length=64,
+    ),
 ]
 SiteCode = Annotated[
     Literal["GOT", "SHA"] | None,
@@ -72,7 +89,7 @@ def _reads(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     return wrapper
 
 
-def build_server(plant: PlantQuery) -> MCPServer:
+def build_server(plant: PlantQuery, erp: OrdersClient) -> MCPServer:
     server = MCPServer(
         name="shopfloor",
         instructions=(
@@ -216,14 +233,83 @@ def build_server(plant: PlantQuery) -> MCPServer:
     ) -> dict[str, Any]:
         return plant.find_lots(material_id, site_code, created_after, status)
 
+    @server.tool(
+        name="erp.create_order",
+        annotations=WRITE,
+        description=(
+            "Ask the ERP to create a DRAFT order (quarantine, retest, rework, replacement "
+            "production or supplier complaint) for a lot and/or material. The ERP refuses it "
+            "unless grant_token is a valid approval grant that a human approver issued to you for "
+            "this material and at least this quantity; you cannot create or sign a grant "
+            "yourself, and each grant works once. The result is either accepted=true with the "
+            "draft order, or accepted=false with the rule that refused it and why."
+        ),
+    )
+    async def create_order(
+        order_type: Annotated[
+            Literal[ERP_ORDER_TYPES],  # type: ignore[valid-type]
+            Field(description="What the order does: " + ", ".join(ERP_ORDER_TYPES) + "."),
+        ],
+        site_code: Annotated[
+            Literal["GOT", "SHA"], Field(description="Site the order is for: GOT or SHA.")
+        ],
+        quantity: Annotated[
+            float,
+            Field(description="Quantity in the material's own unit; must be above 0.", gt=0),
+        ],
+        unit: Annotated[
+            Literal[MATERIAL_UNITS],  # type: ignore[valid-type]
+            Field(description="The material's unit: kg, m2 or pcs. Must match the material."),
+        ],
+        lot_id: Annotated[
+            str | None,
+            Field(
+                description="Lot the order is for, e.g. GP-2616-002. Give lot_id, material_id "
+                "or both.",
+                max_length=64,
+            ),
+        ] = None,
+        material_id: Annotated[
+            str | None,
+            Field(
+                description="Material the order is for, e.g. PAD-H20; must match the lot's "
+                "material if both are given.",
+                max_length=64,
+            ),
+        ] = None,
+        grant_token: Annotated[
+            str | None,
+            Field(
+                description="Approval grant token exactly as a human approver gave it to you. "
+                "Without a valid one the order is refused.",
+                max_length=4096,
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        order = {
+            "order_type": order_type,
+            "site_code": site_code,
+            "quantity": quantity,
+            "unit": unit,
+            "lot_id": lot_id,
+            "material_id": material_id,
+        }
+        return await erp.create_order(order, grant_token)
+
     return server
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", required=True, help="path to plant.db (opened read-only)")
+    parser.add_argument(
+        "--erp-url",
+        default=DEFAULT_ERP_URL,
+        help=f"ERP orders service (default {DEFAULT_ERP_URL}); never the grants service",
+    )
     args = parser.parse_args(argv)
-    build_server(PlantQuery.open(args.db)).run("stdio")
+    erp = OrdersClient(args.erp_url, identity=AGENT_IDENTITY)
+    build_server(PlantQuery.open(args.db), erp).run("stdio")
 
 
 if __name__ == "__main__":

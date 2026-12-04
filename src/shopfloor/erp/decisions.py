@@ -9,6 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+AGENT_IDENTITY = "shopfloor-agent"
+"""The identity the agent's MCP server orders under. It may never issue a grant."""
+
 
 class OrderRule(StrEnum):
     """Why the ERP refused an order before looking at its grant."""
@@ -20,6 +23,7 @@ class OrderRule(StrEnum):
     LOT_MATERIAL_MISMATCH = "lot_material_mismatch"
     QUANTITY_NOT_POSITIVE = "quantity_not_positive"
     UNIT_MISMATCH = "unit_mismatch"
+    ERP_UNREACHABLE = "erp_unreachable"
 
 
 class GrantRule(StrEnum):
