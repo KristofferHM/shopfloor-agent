@@ -1,0 +1,178 @@
+"""The provider seam. The NVIDIA provider is constructed here but never called."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+
+from shopfloor.agent.providers import (
+    KEY_ENV,
+    MODEL_ENV,
+    NvidiaProvider,
+    ProviderConfigError,
+    ProviderError,
+    ScriptedProvider,
+    ScriptError,
+    ScriptExhausted,
+    load_script_book,
+    wire_names,
+)
+
+TOOLS = [
+    {"type": "function", "function": {"name": n, "description": "", "parameters": {}}}
+    for n in ("lot_genealogy", "erp.create_order")
+]
+FAKE_KEY = "nvapi-not-a-real-key-0123456789abcdef"
+
+
+def ask(provider: Any, messages: list[dict[str, Any]] | None = None) -> Any:
+    async def main() -> Any:
+        return await provider.complete(
+            messages or [{"role": "user", "content": "hi"}], TOOLS, {"type": "object"}, max_tokens=7
+        )
+
+    return anyio.run(main)
+
+
+def test_scripted_replays_tool_calls_final_answers_and_raw_text() -> None:
+    p = ScriptedProvider(
+        [
+            {"tool_calls": [{"name": "lot_genealogy", "arguments": {"lot_id": "GP-2616-002"}}]},
+            {"tool_calls": [{"name": "lot_genealogy", "arguments": "{not json"}]},
+            {"content": "I think it is the mixer."},
+            {"final": {"sufficient_data": False}, "usage": {"completion_tokens": 12}},
+        ]
+    )
+    first = ask(p)
+    assert first.provider == "scripted" and first.content is None
+    assert first.tool_calls[0].name == "lot_genealogy"
+    assert json.loads(first.tool_calls[0].arguments) == {"lot_id": "GP-2616-002"}
+    assert first.finish_reason == "tool_calls" and first.usage.completion_tokens == 0
+    assert ask(p).tool_calls[0].arguments == "{not json"
+    assert ask(p).content == "I think it is the mixer."
+    last = ask(p)
+    assert json.loads(last.content) == {"sufficient_data": False}
+    assert last.usage.completion_tokens == 12 and last.response_id is None
+    assert p.remaining == 0
+    assert p.calls[0]["tools"] == ["lot_genealogy", "erp.create_order"]
+    assert p.calls[0]["max_tokens"] == 7
+
+
+def test_a_script_that_runs_out_raises_a_typed_error() -> None:
+    p = ScriptedProvider([{"content": "x"}])
+    ask(p)
+    with pytest.raises(ScriptExhausted, match="script has 1 replies; reply 2 asked for"):
+        ask(p)
+    assert issubclass(ScriptExhausted, ProviderError)
+
+
+@pytest.mark.parametrize(
+    "script, match",
+    [
+        ("not a list", "list of replies"),
+        ([{}], "exactly one of"),
+        ([{"final": {}, "content": "x"}], "exactly one of"),
+        ([{"tool_calls": []}], "non-empty list"),
+        ([{"tool_calls": [{"arguments": {}}]}], "string name"),
+        ([{"content": 3}], "must be a string"),
+        ([{"content": "x", "provider": "nvidia"}], "unknown keys"),
+        ([{"content": "x", "usage": {"cost": 1}}], "usage takes"),
+    ],
+)
+def test_a_badly_shaped_script_is_refused(script: Any, match: str) -> None:
+    with pytest.raises(ScriptError, match=match):
+        ScriptedProvider(script)
+
+
+def test_script_files_load(tmp_path: Path) -> None:
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps({"replies": [{"content": "x"}]}), encoding="utf-8")
+    assert ask(ScriptedProvider.from_file(one)).content == "x"
+    book = tmp_path / "book.json"
+    book.write_text(json.dumps({"notifications": {"QN-1": [{"content": "x"}]}}), encoding="utf-8")
+    assert load_script_book(book) == {"QN-1": [{"content": "x"}]}
+    book.write_text(json.dumps({"notifications": {"QN-2": [{}]}}), encoding="utf-8")
+    with pytest.raises(ScriptError, match="QN-2"):
+        load_script_book(book)
+    book.write_text(json.dumps([]), encoding="utf-8")
+    with pytest.raises(ScriptError):
+        load_script_book(book)
+
+
+def test_nvidia_refuses_to_construct_without_a_key() -> None:
+    with pytest.raises(ProviderConfigError, match=f"{KEY_ENV} is not set"):
+        NvidiaProvider({MODEL_ENV: "some/model"})
+    with pytest.raises(ProviderConfigError, match=f"{KEY_ENV} is not set"):
+        NvidiaProvider({KEY_ENV: "   ", MODEL_ENV: "some/model"})
+
+
+def test_nvidia_refuses_to_pick_a_model_itself() -> None:
+    with pytest.raises(ProviderConfigError, match=f"{MODEL_ENV} is not set"):
+        NvidiaProvider({KEY_ENV: FAKE_KEY})
+
+
+def test_nvidia_never_shows_its_key() -> None:
+    p = NvidiaProvider({KEY_ENV: FAKE_KEY, MODEL_ENV: "some/model"})
+    assert FAKE_KEY not in repr(p) and FAKE_KEY not in str(p)
+    body, _ = p.build_request([{"role": "user", "content": "hi"}], TOOLS, max_tokens=5)
+    assert FAKE_KEY not in json.dumps(body)
+
+
+def test_nvidia_request_is_deterministic_and_names_the_model() -> None:
+    p = NvidiaProvider({KEY_ENV: FAKE_KEY, MODEL_ENV: "some/model"}, seed=11)
+    history = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "erp.create_order", "arguments": "{}"},
+                }
+            ],
+        },
+    ]
+    body, from_wire = p.build_request(history, TOOLS, max_tokens=5)
+    assert body["temperature"] == 0 and body["seed"] == 11 and body["model"] == "some/model"
+    assert body["max_tokens"] == 5
+    assert [t["function"]["name"] for t in body["tools"]] == ["lot_genealogy", "erp_create_order"]
+    assert body["messages"][1]["tool_calls"][0]["function"]["name"] == "erp_create_order"
+    assert history[1]["tool_calls"][0]["function"]["name"] == "erp.create_order"
+    assert from_wire == {"lot_genealogy": "lot_genealogy", "erp_create_order": "erp.create_order"}
+
+
+def test_nvidia_reply_parsing_maps_names_back_and_refuses_a_substituted_model() -> None:
+    p = NvidiaProvider({KEY_ENV: FAKE_KEY, MODEL_ENV: "some/model"})
+    data = {
+        "id": "chatcmpl-1",
+        "model": "some/model",
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "erp_create_order", "arguments": "{}"}}
+                    ],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+    }
+    reply = p.parse_reply(data, {"erp_create_order": "erp.create_order"})
+    assert reply.tool_calls[0].name == "erp.create_order"
+    assert reply.usage.prompt_tokens == 100 and reply.response_id == "chatcmpl-1"
+    with pytest.raises(ProviderError, match="other/model"):
+        p.parse_reply(data | {"model": "other/model"}, {})
+
+
+def test_wire_names_are_one_to_one() -> None:
+    assert wire_names(["a.b", "c"]) == {"a.b": "a_b", "c": "c"}
+    with pytest.raises(ProviderError, match="unambiguous"):
+        wire_names(["a.b", "a_b"])
