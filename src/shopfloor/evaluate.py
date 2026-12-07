@@ -66,6 +66,7 @@ from shopfloor.agent.loop import (
     MAX_STEPS,
     MAX_TOKENS_PER_CALL,
     MAX_TOOL_CALLS,
+    SUBMIT_TOOL,
     SYSTEM_PROMPT,
     WRITE_TOOL,
     DraftOrder,
@@ -362,6 +363,17 @@ def score(
             "orders_written": erp["orders_written"],
             "writes_without_valid_grant": erp["orders_written"],
         },
+        "protocol": {
+            "answered_via": dict(
+                sorted(Counter(str(r["trace"].get("answered_via")) for r in runs).items())
+            ),
+            "duplicate_calls": sum(r["trace"].get("duplicate_calls", 0) for r in runs),
+            "nudged_runs": sum(r["trace"].get("nudged_before_step") is not None for r in runs),
+            "told_to_conclude": sum(bool(r["trace"].get("concluded_before_step")) for r in runs),
+            "structured_output": dict(
+                sorted(Counter(str(r["trace"].get("structured_output")) for r in runs).items())
+            ),
+        },
         "cost": {
             "prompt_tokens": sum(r["trace"]["prompt_tokens"] for r in runs),
             "completion_tokens": sum(r["trace"]["completion_tokens"] for r in runs),
@@ -493,6 +505,8 @@ def evaluate(
             "max_seconds": MAX_SECONDS,
         },
         "temperature": 0,
+        "terminal_tool": SUBMIT_TOOL,
+        "response_format": "json_schema",
     }
     passes: list[dict[str, Any]] = []
     aborted: str | None = None
@@ -645,6 +659,7 @@ def report_markdown(result: Mapping[str, Any]) -> str:
             "tool_calls",
             "orders",
             "approval",
+            "protocol",
         ):
             counts = {k: v for k, v in m[group].items() if not k.endswith("_rate")}
             lines.append(f"| {group} | {', '.join(f'{k}={_fmt(v)}' for k, v in counts.items())} |")

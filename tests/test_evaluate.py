@@ -463,3 +463,16 @@ def test_cli_refuses_a_model_run_without_a_key_or_with_too_few_repeats(
 def test_cli_needs_a_script_for_the_scripted_provider(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         main(["--provider", "scripted", "--split", "dev", "--out", str(tmp_path)])
+
+
+def test_protocol_counts(scored: tuple[dict[str, Any], list[dict[str, Any]]]) -> None:
+    """QN-00003 repeats one genealogy call for all 8 steps: 1 executed, 7 duplicates; it is the
+    only run that reaches the nudge and the only one told to conclude. Every fixture answer is
+    plain JSON text, and scripts send no response_format."""
+    assert scored[0]["protocol"] == {
+        "answered_via": {"None": 1, "text": 4},
+        "duplicate_calls": 7,
+        "nudged_runs": 1,
+        "told_to_conclude": 1,
+        "structured_output": {"None": 5},
+    }
