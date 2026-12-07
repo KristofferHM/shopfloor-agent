@@ -15,14 +15,22 @@ Messages use the OpenAI chat shape (``system``/``user``/``assistant``/``tool`` r
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+import email.utils
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
+import statistics
+import threading
+import time
 from typing import Any, Protocol
 
+import anyio
 import httpx
 
 NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -210,6 +218,176 @@ def load_script_book(path: str | Path) -> dict[str, list[dict[str, Any]]]:
     return book
 
 
+# -- throttling and retries -----------------------------------------------------------------------
+
+REQUESTS_PER_MINUTE = 35.0
+"""Below the hosted free tier's published ceiling of 40 requests a minute."""
+ATTEMPTS_ON_429 = 6
+ATTEMPTS_ON_5XX = 3
+BACKOFF_CAP_SECONDS = 30.0
+
+Sleep = Callable[[float], Awaitable[None]]
+
+
+class ProviderRateLimited(ProviderError):
+    """HTTP 429 on every attempt."""
+
+
+class ProviderUnavailable(ProviderError):
+    """HTTP 5xx or a transport failure on every attempt."""
+
+
+class ProviderRejected(ProviderError):
+    """A client error (4xx other than 429): the request itself is wrong, so it is not retried."""
+
+
+class RateLimiter:
+    """A token bucket of one token, refilled every ``60 / per_minute`` seconds.
+
+    With a capacity of one there are no bursts: consecutive requests are at least one interval
+    apart, so no 60-second window ever holds more than ``per_minute`` of them. The interval is
+    rounded up to the microsecond so float rounding can never squeeze an extra request in. A slot
+    is reserved under a thread lock and waited for outside it, so the limiter works across event
+    loops (the harness starts a new one per pass).
+    """
+
+    def __init__(
+        self,
+        per_minute: float = REQUESTS_PER_MINUTE,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Sleep = anyio.sleep,
+    ) -> None:
+        if per_minute <= 0:
+            raise ValueError("per_minute must be positive")
+        self.per_minute = per_minute
+        self.interval = math.ceil(60_000_000 / per_minute) / 1_000_000
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next = -math.inf
+        self.sent: list[float] = []
+        self.waited = 0.0
+
+    async def acquire(self) -> float:
+        """Wait for the next free slot; return the clock time the request may go at."""
+        with self._lock:
+            now = self._clock()
+            slot = max(now, self._next)
+            self._next = slot + self.interval
+            self.sent.append(slot)
+            self.waited += slot - now
+        if slot > now:
+            await self._sleep(slot - now)
+        return slot
+
+    def spacing(self) -> dict[str, float | int | None]:
+        gaps = [b - a for a, b in zip(self.sent, self.sent[1:], strict=False)]
+        return {
+            "requests": len(self.sent),
+            "interval_seconds": self.interval,
+            "min_spacing_seconds": round(min(gaps), 6) if gaps else None,
+            "median_spacing_seconds": round(statistics.median(gaps), 6) if gaps else None,
+            "throttle_wait_seconds": round(self.waited, 3),
+        }
+
+
+SHARED_LIMITER = RateLimiter()
+"""One bucket for every NVIDIA call in the process."""
+
+
+def retry_after_seconds(value: str | None, now: datetime | None = None) -> float | None:
+    """``Retry-After`` as seconds: either a number of seconds or an HTTP date."""
+    if value is None or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - (now or datetime.now(UTC))).total_seconds())
+
+
+def backoff_seconds(retry: int, rng: random.Random) -> float:
+    """The wait before retry number ``retry`` (1, 2, 3, ...): 1 s, 2 s, 4 s, ... plus up to 25 %
+    jitter, never more than :data:`BACKOFF_CAP_SECONDS`."""
+    base = min(2.0 ** (retry - 1), BACKOFF_CAP_SECONDS)
+    return min(BACKOFF_CAP_SECONDS, base + rng.uniform(0.0, 0.25 * base))
+
+
+@dataclass
+class RetryStats:
+    attempts: int = 0
+    retries: dict[str, int] = field(default_factory=dict)
+    backoff_wait_seconds: float = 0.0
+    gave_up: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempts": self.attempts,
+            "retries": dict(sorted(self.retries.items())),
+            "backoff_wait_seconds": round(self.backoff_wait_seconds, 3),
+            "gave_up": dict(sorted(self.gave_up.items())),
+        }
+
+
+async def send_with_retries(
+    send: Callable[[], Awaitable[httpx.Response]],
+    *,
+    limiter: RateLimiter,
+    sleep: Sleep = anyio.sleep,
+    rng: random.Random | None = None,
+    stats: RetryStats | None = None,
+) -> httpx.Response:
+    """Send through the limiter, retrying what may succeed later.
+
+    429 is tried up to :data:`ATTEMPTS_ON_429` times, 5xx and transport failures up to
+    :data:`ATTEMPTS_ON_5XX`; the wait is ``Retry-After`` when the server sends one, otherwise
+    :func:`backoff_seconds`. Any other status of 400 or more raises :class:`ProviderRejected` at
+    once. Every attempt, retries included, takes a slot from the limiter.
+    """
+    rng = rng or random.Random()
+    stats = stats if stats is not None else RetryStats()
+    attempt = 0
+    while True:
+        attempt += 1
+        stats.attempts += 1
+        await limiter.acquire()
+        response: httpx.Response | None = None
+        try:
+            response = await send()
+        except httpx.HTTPError as e:
+            kind, detail = "transport", f"NVIDIA API request failed: {type(e).__name__}"
+        else:
+            if response.status_code < 400:
+                return response
+            kind = str(response.status_code)
+            detail = f"NVIDIA API answered HTTP {response.status_code}: {response.text[:300]}"
+        error: type[ProviderError]
+        if kind == "429":
+            limit, error = ATTEMPTS_ON_429, ProviderRateLimited
+        elif kind == "transport" or int(kind) >= 500:
+            limit, error = ATTEMPTS_ON_5XX, ProviderUnavailable
+        else:
+            raise ProviderRejected(detail)
+        if attempt >= limit:
+            stats.gave_up[kind] = stats.gave_up.get(kind, 0) + 1
+            raise error(f"{detail} (gave up after {attempt} attempts)")
+        header = None if response is None else response.headers.get("retry-after")
+        delay = retry_after_seconds(header)
+        if delay is None:
+            delay = backoff_seconds(attempt, rng)
+        stats.retries[kind] = stats.retries.get(kind, 0) + 1
+        stats.backoff_wait_seconds += delay
+        await sleep(delay)
+
+
 # -- NVIDIA ---------------------------------------------------------------------------------------
 
 _WIRE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -232,6 +410,9 @@ def wire_names(names: Sequence[str]) -> dict[str, str]:
 class NvidiaProvider:
     """NVIDIA's hosted OpenAI-compatible chat completions API. Not called by any test.
 
+    Every request goes through :data:`SHARED_LIMITER` (35 a minute for the whole process) and
+    :func:`send_with_retries`; only exhausted retries or a client error raise.
+
     ``response_schema`` is not sent as ``response_format``: whether the endpoint accepts a JSON
     schema together with tools is unverified, so the schema travels in the system prompt and the
     loop validates the answer. Nothing here falls back to another model or endpoint.
@@ -246,6 +427,7 @@ class NvidiaProvider:
         base_url: str = NVIDIA_BASE_URL,
         seed: int = DEFAULT_SEED,
         timeout: float = 120.0,
+        limiter: RateLimiter | None = None,
     ) -> None:
         env = os.environ if env is None else env
         key = env.get(KEY_ENV, "").strip()
@@ -264,6 +446,13 @@ class NvidiaProvider:
         self.base_url = base_url.rstrip("/")
         self.seed = seed
         self.timeout = timeout
+        self.limiter = SHARED_LIMITER if limiter is None else limiter
+        self.retry_stats = RetryStats()
+        self._rng = random.Random(seed)
+
+    def throttle_report(self) -> dict[str, Any]:
+        """How the throttle behaved: request spacing, waits, retries. Holds no credential."""
+        return {**self.limiter.spacing(), **self.retry_stats.to_dict()}
 
     def __repr__(self) -> str:
         return f"NvidiaProvider(model={self.model!r}, base_url={self.base_url!r})"
@@ -348,15 +537,16 @@ class NvidiaProvider:
         max_tokens: int,
     ) -> ModelReply:
         body, from_wire = self.build_request(messages, tools, max_tokens=max_tokens)
-        try:
-            async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as http:
-                r = await http.post(
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as http:
+
+            async def send() -> httpx.Response:
+                return await http.post(
                     "/chat/completions",
                     json=body,
                     headers={"Authorization": f"Bearer {self.__key}"},
                 )
-        except httpx.HTTPError as e:
-            raise ProviderError(f"NVIDIA API request failed: {type(e).__name__}") from None
-        if r.status_code != 200:
-            raise ProviderError(f"NVIDIA API answered HTTP {r.status_code}: {r.text[:300]}")
+
+            r = await send_with_retries(
+                send, limiter=self.limiter, rng=self._rng, stats=self.retry_stats
+            )
         return self.parse_reply(r.json(), from_wire)
