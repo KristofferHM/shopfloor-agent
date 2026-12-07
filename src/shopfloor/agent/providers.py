@@ -82,6 +82,9 @@ class ModelReply:
     """``stop``, ``tool_calls`` or ``length`` (the reply was cut off at ``max_tokens``)."""
     response_id: str | None = None
     """The provider's own id for the reply; ``None`` for scripted replies."""
+    structured_output: str | None = None
+    """``json_schema`` if the answer schema went as ``response_format``, ``unsupported`` if the
+    endpoint refused it and the call was repeated without; ``None`` where it does not apply."""
 
 
 class Provider(Protocol):
@@ -178,6 +181,7 @@ class ScriptedProvider:
             {
                 "messages": json.loads(json.dumps(list(messages))),
                 "tools": [t["function"]["name"] for t in tools],
+                "tool_specs": json.loads(json.dumps(list(tools))),
                 "response_schema": response_schema,
                 "max_tokens": max_tokens,
             }

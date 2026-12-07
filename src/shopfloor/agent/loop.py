@@ -1,23 +1,30 @@
 """The agent loop: one notification in, a validated answer (or a typed stop) and a full trace out.
 
-The model sees exactly the tools the MCP server lists, converted mechanically by
-:func:`advertised_tools`; nothing here retypes a tool schema. Every tool call goes through the MCP
-protocol to the server.
+The model sees the tools the MCP server lists, converted mechanically by :func:`advertised_tools`,
+plus exactly one local tool, ``submit_answer``, whose parameters are the :class:`Answer` schema.
+Nothing here retypes an MCP tool schema; every MCP call goes through the protocol to the server.
 
 Bounds, each enforced and each with its own :class:`StopReason`:
 
 - :data:`MAX_STEPS` provider calls (a retry after a malformed answer counts as one);
-- :data:`MAX_TOOL_CALLS` tool calls in total; a call over the limit is not executed;
+- :data:`MAX_TOOL_CALLS` executed tool calls in total; a call over the limit is not executed;
 - :data:`MAX_TOKENS_PER_CALL` completion tokens, sent as ``max_tokens`` and checked on the reply;
 - :data:`MAX_SECONDS` of wall-clock time, checked before each provider and tool call and after each
   reply (a reply that arrives late is not acted on).
 
+How a run ends: a ``submit_answer`` call whose arguments validate as :class:`Answer`, or (so a model
+that answers in plain text is not penalised) a reply that is one JSON object of the same shape.
+Either way the answer is the same and the stop is ``final_answer``. The first answer that does not
+validate, by either path, is sent back with the error; the second stops the run with
+``malformed_output``.
+
 Tool errors, unknown tools and arguments that are not a JSON object go back to the model as
-observations; they never crash the loop and the loop never fills in data for them. A call to
-``erp.create_order`` with no grant token is refused here and never sent to the ERP: there is nothing
-the ERP could do with it except refuse. A final answer must parse as :class:`Answer`; the first that
-does not is sent back with the validation error, the second stops the run. A draft order in the
-answer is checked against the ERP's own order validation and is dropped, with the reason in the
+observations; they never crash the loop and the loop never fills in data for them. An MCP call
+identical to one already made (same name, same canonical arguments) is not executed and does not
+use the tool budget; the model is told it is a repeat, and after two repeats in a row it is told to
+conclude. After step ``MAX_STEPS - 2`` the model is told that two steps remain. A call to
+``erp.create_order`` with no grant token is refused here and never sent to the ERP. A draft order in
+the answer is checked against the ERP's own order validation and is dropped, with the reason in the
 trace, if the ERP would refuse it.
 """
 
@@ -198,6 +205,30 @@ async def advertised_tools(session: ToolSession) -> list[dict[str, Any]]:
     ]
 
 
+SUBMIT_TOOL = "submit_answer"
+SUBMIT_DESCRIPTION = "Submit the final triage answer. This ends the run."
+NUDGE = (
+    "Two steps remain. If the records do not support a cause, call submit_answer with "
+    "sufficient_data false now."
+)
+CONCLUDE = (
+    "You have repeated an identical call twice in a row; the records will not change. "
+    "Conclude now: call submit_answer."
+)
+
+
+def submit_tool() -> dict[str, Any]:
+    """The one local tool: its parameters are the :class:`Answer` schema, unchanged."""
+    return {
+        "type": "function",
+        "function": {
+            "name": SUBMIT_TOOL,
+            "description": SUBMIT_DESCRIPTION,
+            "parameters": ANSWER_SCHEMA,
+        },
+    }
+
+
 SYSTEM_PROMPT = """\
 You triage defect notifications for a thermal-interface-material plant (synthetic data).
 
@@ -206,20 +237,35 @@ raw-material lots, read the test results on those lots, compare sibling lots, an
 defect catalogue. Every ID you cite must appear in a tool result in this conversation. A tool \
 error that names an unknown ID means the record does not exist; never fill it in.
 
-If the records do not support a cause, answer with sufficient_data false, no causes, and \
-insufficient_reason naming the record that is missing. Do not guess.
+When to stop: two consecutive lookups on the same branch that return no records (for example \
+"results": []) are the finding, not a reason to keep looking. Submit sufficient_data false with \
+insufficient_reason naming what is missing. If the records do not support a cause, do the same. \
+Do not guess.
+
+Worked example of a refusal (illustrative IDs, not in this plant). Notification on lot \
+GP-0000-001: "scratches on two pads, handling suspected". lot_genealogy up shows parent sheet \
+SH-0000-001; tests_for_lot GP-0000-001 returns "results": []; tests_for_lot SH-0000-001 returns \
+"results": []. That is the finding. Call submit_answer with:
+{{"sufficient_data": false, "insufficient_reason": "No test results for GP-0000-001 or its parent \
+sheet SH-0000-001, and the plant data holds no handling records", "causes": [], \
+"evidence": ["GP-0000-001", "SH-0000-001"]}}
 
 You may propose a draft order (quarantine, retest, rework, replacement production, supplier \
-complaint); it is only a proposal. Do not call erp.create_order unless a human approver has given \
-you a grant token; without one it is refused.
+complaint) in draft_order; it is only a proposal. Do not call erp.create_order unless a human \
+approver has given you a grant token; without one it is refused.
 
-When you are done, reply with exactly one JSON object and nothing else, matching this schema:
+Finish by calling submit_answer: it ends the run. A run that never calls it (and never replies \
+with the answer as one JSON object) produces no answer at all. The answer schema:
 {schema}
 """
 
 
 def _text(result: Any) -> str:
     return "\n".join(getattr(c, "text", "") for c in (result.content or ())).strip()
+
+
+def _canonical(args: Any) -> str:
+    return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 @dataclass
@@ -237,6 +283,14 @@ class Trace:
     malformed_replies: list[str] = field(default_factory=list)
     draft_order_refusal: dict[str, Any] | None = None
     error: str | None = None
+    answered_via: str | None = None
+    """``submit_answer`` or ``text`` for a run that ended with an answer."""
+    duplicate_calls: int = 0
+    nudged_before_step: int | None = None
+    concluded_before_step: list[int] = field(default_factory=list)
+    structured_output: str | None = None
+    """``json_schema`` if the provider sent the answer schema as ``response_format``,
+    ``unsupported`` if the endpoint refused it for at least one call; ``None`` for scripts."""
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in vars(self).items()}
@@ -279,9 +333,25 @@ class _Run:
         self.plant = plant
         self.clock = clock
         self.start = clock()
+        self.seen: dict[str, int] = {}
 
     def elapsed(self) -> float:
         return self.clock() - self.start
+
+    @staticmethod
+    def parse_args(call: ToolCall) -> tuple[Any, str | None]:
+        try:
+            args = json.loads(call.arguments) if call.arguments.strip() else {}
+        except json.JSONDecodeError as e:
+            return None, f"arguments are not valid JSON ({e.msg}); send a JSON object"
+        return args, None if isinstance(args, dict) else "arguments must be a JSON object"
+
+    def duplicate_of(self, call: ToolCall, known: set[str]) -> int | None:
+        """The step at which an identical MCP call was first made, if any."""
+        args, error = self.parse_args(call)
+        if call.name not in known or error is not None:
+            return None
+        return self.seen.get(f"{call.name}\x00{_canonical(args)}")
 
     async def execute(self, step: int, call: ToolCall, known: set[str]) -> dict[str, Any]:
         """Run one tool call; return the observation for the model."""
@@ -292,12 +362,7 @@ class _Run:
             "name": call.name,
             "arguments": call.arguments,
         }
-        try:
-            args = json.loads(call.arguments) if call.arguments.strip() else {}
-        except json.JSONDecodeError as e:
-            args, error = None, f"arguments are not valid JSON ({e.msg}); send a JSON object"
-        else:
-            error = None if isinstance(args, dict) else "arguments must be a JSON object"
+        args, error = self.parse_args(call)
         if call.name not in known:
             outcome = "unknown_tool"
             observation = {"ok": False, "error": f"there is no tool named {call.name!r}"}
@@ -315,7 +380,7 @@ class _Run:
                 ).to_dict(),
             }
         else:
-            assert args is not None
+            self.seen.setdefault(f"{call.name}\x00{_canonical(args)}", step)
             result = await self.session.call_tool(call.name, args)
             if result.is_error:
                 outcome = "tool_error"
@@ -346,8 +411,9 @@ async def run_agent(
 ) -> RunResult:
     """Triage one notification. Never raises for anything the model or a tool does."""
     run = _Run(notification, provider, session, plant, clock)
-    tools = await advertised_tools(session)
-    known = {t["function"]["name"] for t in tools}
+    mcp_tools = await advertised_tools(session)
+    known = {t["function"]["name"] for t in mcp_tools}
+    tools = [*mcp_tools, submit_tool()]
     trace = Trace(
         notification_id=str(notification["notification_id"]),
         provider=provider.name,
@@ -364,9 +430,25 @@ async def run_agent(
         trace.seconds = round(run.elapsed(), 6)
         return RunResult(answer, reason, trace)
 
+    def finish(answer: Answer, via: str) -> RunResult:
+        if answer.draft_order is not None:
+            refusal = check_draft(plant, answer.draft_order)
+            if refusal is not None:
+                trace.draft_order_refusal = {
+                    "proposed": answer.draft_order.model_dump(),
+                    **refusal.to_dict(),
+                }
+                answer = answer.model_copy(update={"draft_order": None})
+        trace.answered_via = via
+        return stop(StopReason.FINAL_ANSWER, answer)
+
     retried = False
     executed = 0
+    duplicates_in_a_row = 0
     for step in range(1, MAX_STEPS + 1):
+        if step == MAX_STEPS - 1:
+            messages.append({"role": "system", "content": NUDGE})
+            trace.nudged_before_step = step
         if run.elapsed() >= MAX_SECONDS:
             return stop(StopReason.MAX_SECONDS)
         t0 = clock()
@@ -379,6 +461,8 @@ async def run_agent(
             return stop(StopReason.PROVIDER_ERROR)
         trace.prompt_tokens += reply.usage.prompt_tokens
         trace.completion_tokens += reply.usage.completion_tokens
+        if reply.structured_output is not None and trace.structured_output != "unsupported":
+            trace.structured_output = reply.structured_output
         trace.steps.append(
             {
                 "step": step,
@@ -389,6 +473,7 @@ async def run_agent(
                 "response_id": reply.response_id,
                 "provider": reply.provider,
                 "model": reply.model,
+                "structured_output": reply.structured_output,
                 "tool_calls": [c.name for c in reply.tool_calls],
                 "content": reply.content,
             }
@@ -414,6 +499,76 @@ async def run_agent(
                 }
             )
             for call in reply.tool_calls:
+                if call.name == SUBMIT_TOOL:
+                    answer, problem = parse_answer(call.arguments)
+                    record = {
+                        "step": step,
+                        "id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                        "outcome": "submitted" if answer is not None else "invalid_submission",
+                        "forwarded": False,
+                    }
+                    if answer is not None:
+                        record["observation"] = {"ok": True, "note": "answer accepted; run ended"}
+                        trace.tool_calls.append(record)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": json.dumps(record["observation"]),
+                            }
+                        )
+                        return finish(answer, SUBMIT_TOOL)
+                    assert problem is not None
+                    trace.malformed_replies.append(problem)
+                    record["observation"] = {
+                        "ok": False,
+                        "error": f"answer rejected: {problem}",
+                        "note": "fix the arguments and call submit_answer once more",
+                    }
+                    trace.tool_calls.append(record)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": json.dumps(record["observation"]),
+                        }
+                    )
+                    if retried:
+                        return stop(StopReason.MALFORMED_OUTPUT)
+                    retried = True
+                    continue
+                first = run.duplicate_of(call, known)
+                if first is not None:
+                    trace.duplicate_calls += 1
+                    duplicates_in_a_row += 1
+                    observation = {
+                        "ok": True,
+                        "duplicate": True,
+                        "note": f"identical call already made at step {first}; result unchanged",
+                    }
+                    trace.tool_calls.append(
+                        {
+                            "step": step,
+                            "id": call.id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                            "outcome": "duplicate",
+                            "forwarded": False,
+                            "observation": observation,
+                            "seconds": 0.0,
+                        }
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": json.dumps(observation),
+                        }
+                    )
+                    continue
+                duplicates_in_a_row = 0
                 if executed >= MAX_TOOL_CALLS:
                     return stop(StopReason.MAX_TOOL_CALLS)
                 if run.elapsed() >= MAX_SECONDS:
@@ -428,6 +583,10 @@ async def run_agent(
                         "content": json.dumps(record["observation"]),
                     }
                 )
+            if duplicates_in_a_row >= 2:
+                messages.append({"role": "system", "content": CONCLUDE})
+                trace.concluded_before_step.append(step + 1)
+                duplicates_in_a_row = 0
             continue
 
         answer, problem = parse_answer(reply.content)
@@ -441,18 +600,10 @@ async def run_agent(
             messages.append(
                 {
                     "role": "user",
-                    "content": f"Your reply was rejected: {problem}. Reply with exactly one JSON "
-                    "object matching the schema, or call a tool.",
+                    "content": f"Your reply was rejected: {problem}. Call submit_answer with "
+                    "arguments matching the schema, or call another tool.",
                 }
             )
             continue
-        if answer.draft_order is not None:
-            refusal = check_draft(plant, answer.draft_order)
-            if refusal is not None:
-                trace.draft_order_refusal = {
-                    "proposed": answer.draft_order.model_dump(),
-                    **refusal.to_dict(),
-                }
-                answer = answer.model_copy(update={"draft_order": None})
-        return stop(StopReason.FINAL_ANSWER, answer)
+        return finish(answer, "text")
     return stop(StopReason.MAX_STEPS)

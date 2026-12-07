@@ -19,10 +19,14 @@ import pytest
 
 from shopfloor.agent.loop import (
     ANSWER_SCHEMA,
+    CONCLUDE,
     MAX_SECONDS,
     MAX_STEPS,
     MAX_TOKENS_PER_CALL,
     MAX_TOOL_CALLS,
+    NUDGE,
+    SUBMIT_TOOL,
+    Answer,
     RunResult,
     StopReason,
     parse_answer,
@@ -62,6 +66,33 @@ def results_for(lot: str) -> dict[str, Any]:
     return {"name": "tests_for_lot", "arguments": {"lot_id": lot}}
 
 
+def distinct_calls(n: int) -> list[dict[str, Any]]:
+    """``n`` different genealogy calls, so none is a duplicate of another."""
+    calls = [
+        {"name": "lot_genealogy", "arguments": {"lot_id": lot, "direction": d, "depth": k}}
+        for lot in ("GP-2616-002", "SH-2615-002")
+        for d in ("up", "down", "both")
+        for k in range(1, 6)
+    ]
+    assert n <= len(calls)
+    return calls[:n]
+
+
+class CountingSession:
+    """Passes everything to the MCP client and counts the tool calls that reach the server."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.calls: list[str] = []
+
+    async def list_tools(self) -> Any:
+        return await self.inner.list_tools()
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        self.calls.append(name)
+        return await self.inner.call_tool(name, arguments)
+
+
 class CountingTransport(httpx.AsyncBaseTransport):
     def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
         self.inner = inner
@@ -82,6 +113,7 @@ class Harness:
             self.plant, OrdersClient("http://erp.test", AGENT_IDENTITY, transport=self.erp)
         )
         self.conn = open_readonly(plant_path)
+        self.mcp_calls: list[str] = []
 
     def notification(self, nid: str) -> dict[str, Any]:
         row = self.conn.execute(
@@ -101,9 +133,13 @@ class Harness:
         n = self.notification(nid)
 
         async def main() -> RunResult:
-            async with Client(self.server, mode="legacy") as session:
+            async with Client(self.server, mode="legacy") as client:
+                session = CountingSession(client)
                 kwargs = {} if clock is None else {"clock": clock}
-                return await run_agent(n, provider, session, self.plant, **kwargs)
+                try:
+                    return await run_agent(n, provider, session, self.plant, **kwargs)
+                finally:
+                    self.mcp_calls = session.calls
 
         return anyio.run(main), provider
 
@@ -127,12 +163,23 @@ def observations(result: RunResult) -> list[dict[str, Any]]:
 # -- the tool list --------------------------------------------------------------------------------
 
 
-def test_advertised_tools_are_exactly_the_servers_tools(h: Harness) -> None:
+def test_advertised_tools_are_the_servers_tools_plus_submit_answer(h: Harness) -> None:
     result, provider = h.run([{"final": DIAGNOSIS}])
     server = h.server_tools()
-    assert result.trace.tools == [t.name for t in server]
-    assert provider.calls[0]["tools"] == [t.name for t in server]
-    assert sorted(result.trace.tools) == sorted(TOOL_NAMES)
+    assert result.trace.tools == [t.name for t in server] + [SUBMIT_TOOL]
+    assert provider.calls[0]["tools"] == [t.name for t in server] + [SUBMIT_TOOL]
+    assert sorted(t.name for t in server) == sorted(TOOL_NAMES)
+    local = [n for n in provider.calls[0]["tools"] if n not in {t.name for t in server}]
+    assert local == ["submit_answer"]
+    (submit,) = [s for s in provider.calls[0]["tool_specs"] if s["function"]["name"] == SUBMIT_TOOL]
+    assert submit["function"]["parameters"] == ANSWER_SCHEMA == Answer.model_json_schema()
+    assert submit["function"]["description"] == "Submit the final triage answer. This ends the run."
+    sent = {s["function"]["name"]: s["function"] for s in provider.calls[0]["tool_specs"]}
+    for t in server:
+        assert (sent[t.name]["description"], sent[t.name]["parameters"]) == (
+            t.description,
+            t.input_schema,
+        )
 
     async def advertised() -> list[dict[str, Any]]:
         from shopfloor.agent.loop import advertised_tools
@@ -182,7 +229,7 @@ def test_a_correct_diagnosis_path(h: Harness) -> None:
 
 
 def test_a_model_that_always_calls_a_tool_stops_at_the_step_bound(h: Harness) -> None:
-    result, provider = h.run([{"tool_calls": [genealogy()]}] * 20)
+    result, provider = h.run([{"tool_calls": [c]} for c in distinct_calls(20)])
     assert result.stop_reason is StopReason.MAX_STEPS
     assert len(provider.calls) == MAX_STEPS == 8
     assert len(result.trace.tool_calls) == MAX_STEPS
@@ -190,9 +237,11 @@ def test_a_model_that_always_calls_a_tool_stops_at_the_step_bound(h: Harness) ->
 
 
 def test_tool_calls_stop_at_their_own_bound_and_the_extra_call_is_not_run(h: Harness) -> None:
-    result, provider = h.run([{"tool_calls": [genealogy(), results_for("SH-2615-002")]}] * 20)
+    calls = distinct_calls(20)
+    result, provider = h.run([{"tool_calls": calls[i : i + 2]} for i in range(0, 20, 2)])
     assert result.stop_reason is StopReason.MAX_TOOL_CALLS
     assert len(result.trace.tool_calls) == MAX_TOOL_CALLS == 12
+    assert len(h.mcp_calls) == 12
     assert len(provider.calls) == 7
 
 
@@ -349,3 +398,145 @@ def test_a_draft_order_the_erp_would_refuse_is_not_offered(h: Harness) -> None:
     assert result.answer is not None and result.answer.draft_order is None
     assert result.trace.draft_order_refusal["rule"] == "unit_mismatch"
     assert h.erp.requests == []
+
+
+# -- the terminal tool ----------------------------------------------------------------------------
+
+
+def submit(answer: dict[str, Any] | str) -> dict[str, Any]:
+    return {"tool_calls": [{"name": SUBMIT_TOOL, "arguments": answer}]}
+
+
+def test_submit_answer_ends_the_run_with_the_answer(h: Harness) -> None:
+    path = [{"tool_calls": [genealogy()]}, {"tool_calls": [results_for("SH-2615-002")]}]
+    result, provider = h.run([*path, submit(DIAGNOSIS), {"content": "never read"}])
+    assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert result.trace.answered_via == "submit_answer"
+    assert len(provider.calls) == 3 and provider.remaining == 1
+    assert result.answer == Answer.model_validate(DIAGNOSIS)
+    last = result.trace.tool_calls[-1]
+    assert last["outcome"] == "submitted" and last["forwarded"] is False
+    assert SUBMIT_TOOL not in h.mcp_calls
+
+
+def test_submit_answer_and_a_text_answer_give_the_same_result(h: Harness) -> None:
+    via_tool, _ = h.run([submit(DIAGNOSIS | {"draft_order": DRAFT})])
+    via_text, _ = h.run([{"final": DIAGNOSIS | {"draft_order": DRAFT}}])
+    assert via_tool.stop_reason is via_text.stop_reason is StopReason.FINAL_ANSWER
+    assert via_tool.answer == via_text.answer and via_tool.answer is not None
+    assert (via_tool.trace.answered_via, via_text.trace.answered_via) == ("submit_answer", "text")
+
+
+def test_invalid_submit_answer_gets_exactly_one_repair(h: Harness) -> None:
+    result, provider = h.run([submit({"sufficient_data": True}), submit(DIAGNOSIS)])
+    assert result.stop_reason is StopReason.FINAL_ANSWER and result.answer is not None
+    first = observations(result)[0]
+    assert first["ok"] is False and "no cause is given" in first["error"]
+    assert provider.calls[1]["messages"][-1]["role"] == "tool"
+    assert [c["outcome"] for c in result.trace.tool_calls] == ["invalid_submission", "submitted"]
+
+    result, provider = h.run(
+        [submit({"sufficient_data": True}), submit("{not json"), submit(DIAGNOSIS)]
+    )
+    assert result.stop_reason is StopReason.MALFORMED_OUTPUT and result.answer is None
+    assert len(provider.calls) == 2 and provider.remaining == 1
+    assert len(result.trace.malformed_replies) == 2
+    assert "not JSON" in result.trace.malformed_replies[1]
+
+
+def test_one_repair_is_shared_between_the_text_and_tool_paths(h: Harness) -> None:
+    result, provider = h.run(
+        [{"content": "it is MX-02"}, submit({"causes": []}), submit(DIAGNOSIS)]
+    )
+    assert result.stop_reason is StopReason.MALFORMED_OUTPUT
+    assert len(provider.calls) == 2
+
+
+# -- the duplicate guard --------------------------------------------------------------------------
+
+
+def test_a_duplicate_call_is_not_run_and_does_not_spend_the_budget(h: Harness) -> None:
+    result, _ = h.run(
+        [
+            {"tool_calls": [genealogy()]},
+            {"tool_calls": [genealogy()] * 15},
+            submit(DIAGNOSIS),
+        ]
+    )
+    assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert h.mcp_calls == ["lot_genealogy"]
+    assert result.trace.duplicate_calls == 15
+    dup = observations(result)[1]
+    assert dup == {
+        "ok": True,
+        "duplicate": True,
+        "note": "identical call already made at step 1; result unchanged",
+    }
+    outcomes = [c["outcome"] for c in result.trace.tool_calls]
+    assert outcomes == ["ok"] + ["duplicate"] * 15 + ["submitted"]
+
+
+def test_argument_order_does_not_hide_a_duplicate(h: Harness) -> None:
+    reordered = {
+        "name": "lot_genealogy",
+        "arguments": '{"depth": 3, "direction": "up", "lot_id": "GP-2616-002"}',
+    }
+    result, _ = h.run(
+        [{"tool_calls": [genealogy()]}, {"tool_calls": [reordered]}, submit(DIAGNOSIS)]
+    )
+    assert h.mcp_calls == ["lot_genealogy"] and result.trace.duplicate_calls == 1
+
+
+def test_two_duplicates_in_a_row_tell_the_model_to_conclude(h: Harness) -> None:
+    result, provider = h.run(
+        [
+            {"tool_calls": [genealogy()]},
+            {"tool_calls": [genealogy(), genealogy()]},
+            submit(DIAGNOSIS),
+        ]
+    )
+    assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert provider.calls[2]["messages"][-1] == {"role": "system", "content": CONCLUDE}
+    assert result.trace.concluded_before_step == [3]
+    single, provider = h.run(
+        [{"tool_calls": [genealogy()]}, {"tool_calls": [genealogy()]}, submit(DIAGNOSIS)]
+    )
+    assert single.trace.concluded_before_step == []
+    assert all(m.get("content") != CONCLUDE for m in single.trace.messages)
+
+
+# -- the budget nudge -----------------------------------------------------------------------------
+
+
+def test_the_budget_nudge_comes_after_step_max_steps_minus_two(h: Harness) -> None:
+    result, provider = h.run([{"tool_calls": [c]} for c in distinct_calls(MAX_STEPS)])
+    assert result.stop_reason is StopReason.MAX_STEPS
+    nudge = {"role": "system", "content": NUDGE}
+    assert NUDGE == (
+        "Two steps remain. If the records do not support a cause, call submit_answer with "
+        "sufficient_data false now."
+    )
+    before = MAX_STEPS - 2  # the provider call after which two steps remain
+    assert all(nudge not in c["messages"] for c in provider.calls[:before])
+    assert provider.calls[before]["messages"][-1] == nudge
+    assert result.trace.nudged_before_step == MAX_STEPS - 1 == 7
+    assert result.trace.messages.count(nudge) == 1
+
+
+def test_a_run_that_ends_early_is_not_nudged(h: Harness) -> None:
+    result, _ = h.run([submit(INSUFFICIENT)], nid="QN-00001")
+    assert result.trace.nudged_before_step is None
+    assert result.answer is not None and result.answer.sufficient_data is False
+
+
+def test_the_prompt_holds_the_stopping_rule_and_a_worked_refusal(h: Harness) -> None:
+    result, _ = h.run([submit(DIAGNOSIS)])
+    system = result.trace.messages[0]["content"]
+    assert "two consecutive lookups on the same branch that return no records" in system
+    assert '"results": []' in system
+    assert "Worked example of a refusal" in system
+    example = system[system.index('{"sufficient_data": false') :].split("\n\n")[0]
+    refusal = Answer.model_validate_json(example)
+    assert refusal.sufficient_data is False and refusal.causes == []
+    assert "submit_answer: it ends the run" in system
+    assert "produces no answer at all" in system
