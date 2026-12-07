@@ -2,12 +2,12 @@
 
 ``complete(messages, tools, response_schema, *, max_tokens) -> ModelReply``
 
-- :class:`ScriptedProvider` replays replies from a script. Every test and every evaluation run so
-  far uses it; it makes no network call and spends no tokens.
+- :class:`ScriptedProvider` replays replies from a script. Every loop and harness test uses it;
+  it makes no network call and spends no tokens.
 - :class:`NvidiaProvider` talks to NVIDIA's OpenAI-compatible endpoint with ``httpx``. It refuses to
   construct without ``NVIDIA_API_KEY`` and ``NVIDIA_MODEL``, never logs or prints the key, sends
   temperature 0 and a fixed seed, and raises instead of accepting a reply from a model other than
-  the one it asked for. No test calls it.
+  the one it asked for. Tests drive it only through an in-memory transport, never the network.
 
 Messages use the OpenAI chat shape (``system``/``user``/``assistant``/``tool`` roles, assistant
 ``tool_calls`` with JSON-string ``arguments``); tool names are the MCP server's own names.
@@ -244,6 +244,11 @@ class ProviderUnavailable(ProviderError):
 class ProviderRejected(ProviderError):
     """A client error (4xx other than 429): the request itself is wrong, so it is not retried."""
 
+    def __init__(self, message: str, status: int = 0, body: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
 
 class RateLimiter:
     """A token bucket of one token, refilled every ``60 / per_minute`` seconds.
@@ -379,7 +384,8 @@ async def send_with_retries(
         elif kind == "transport" or int(kind) >= 500:
             limit, error = ATTEMPTS_ON_5XX, ProviderUnavailable
         else:
-            raise ProviderRejected(detail)
+            assert response is not None
+            raise ProviderRejected(detail, response.status_code, response.text)
         if attempt >= limit:
             stats.gave_up[kind] = stats.gave_up.get(kind, 0) + 1
             raise error(f"{detail} (gave up after {attempt} attempts)")
@@ -412,14 +418,18 @@ def wire_names(names: Sequence[str]) -> dict[str, str]:
 
 
 class NvidiaProvider:
-    """NVIDIA's hosted OpenAI-compatible chat completions API. Not called by any test.
+    """NVIDIA's hosted OpenAI-compatible chat completions API. Tests reach it only through an
+    in-memory ``httpx.MockTransport``; no test opens a network connection.
 
     Every request goes through :data:`SHARED_LIMITER` (35 a minute for the whole process) and
     :func:`send_with_retries`; only exhausted retries or a client error raise.
 
-    ``response_schema`` is not sent as ``response_format``: whether the endpoint accepts a JSON
-    schema together with tools is unverified, so the schema travels in the system prompt and the
-    loop validates the answer. Nothing here falls back to another model or endpoint.
+    ``response_schema`` is sent as ``response_format`` (``json_schema``) together with the tools.
+    The endpoint was checked to accept both in one request on 2026-12-07 (HTTP 200 with a body that
+    matched the schema). If it still answers HTTP 400 naming ``response_format``, that one call is
+    repeated once without it and the reply is marked ``structured_output="unsupported"``, so the
+    downgrade shows in the trace. The loop validates every answer either way. Nothing here falls
+    back to another model or endpoint.
     """
 
     name = "nvidia"
@@ -432,6 +442,7 @@ class NvidiaProvider:
         seed: int = DEFAULT_SEED,
         timeout: float = 120.0,
         limiter: RateLimiter | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         env = os.environ if env is None else env
         key = env.get(KEY_ENV, "").strip()
@@ -453,10 +464,16 @@ class NvidiaProvider:
         self.limiter = SHARED_LIMITER if limiter is None else limiter
         self.retry_stats = RetryStats()
         self._rng = random.Random(seed)
+        self._transport = transport
+        self.structured_output_unsupported = 0
 
     def throttle_report(self) -> dict[str, Any]:
         """How the throttle behaved: request spacing, waits, retries. Holds no credential."""
-        return {**self.limiter.spacing(), **self.retry_stats.to_dict()}
+        return {
+            **self.limiter.spacing(),
+            **self.retry_stats.to_dict(),
+            "structured_output_unsupported": self.structured_output_unsupported,
+        }
 
     def __repr__(self) -> str:
         return f"NvidiaProvider(model={self.model!r}, base_url={self.base_url!r})"
@@ -467,6 +484,7 @@ class NvidiaProvider:
         tools: Sequence[Mapping[str, Any]],
         *,
         max_tokens: int,
+        response_schema: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """The request body and the wire-name -> MCP-name map. Holds no credential."""
         to_wire = wire_names([t["function"]["name"] for t in tools])
@@ -500,9 +518,19 @@ class NvidiaProvider:
             "seed": self.seed,
             "max_tokens": max_tokens,
         }
+        if response_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "triage_answer", "schema": dict(response_schema)},
+            }
         return body, {w: n for n, w in to_wire.items()}
 
-    def parse_reply(self, data: Mapping[str, Any], from_wire: Mapping[str, str]) -> ModelReply:
+    def parse_reply(
+        self,
+        data: Mapping[str, Any],
+        from_wire: Mapping[str, str],
+        structured_output: str | None = None,
+    ) -> ModelReply:
         served = data.get("model")
         if served is not None and served != self.model:
             raise ProviderError(f"asked for model {self.model!r} but {served!r} replied")
@@ -530,6 +558,7 @@ class NvidiaProvider:
             ),
             finish_reason=str(choice.get("finish_reason") or "stop"),
             response_id=data.get("id"),
+            structured_output=structured_output,
         )
 
     async def complete(
@@ -540,8 +569,13 @@ class NvidiaProvider:
         *,
         max_tokens: int,
     ) -> ModelReply:
-        body, from_wire = self.build_request(messages, tools, max_tokens=max_tokens)
-        async with httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout) as http:
+        body, from_wire = self.build_request(
+            messages, tools, max_tokens=max_tokens, response_schema=response_schema
+        )
+        mode = "json_schema"
+        async with httpx.AsyncClient(
+            base_url=self.base_url, timeout=self.timeout, transport=self._transport
+        ) as http:
 
             async def send() -> httpx.Response:
                 return await http.post(
@@ -550,7 +584,18 @@ class NvidiaProvider:
                     headers={"Authorization": f"Bearer {self.__key}"},
                 )
 
-            r = await send_with_retries(
-                send, limiter=self.limiter, rng=self._rng, stats=self.retry_stats
-            )
-        return self.parse_reply(r.json(), from_wire)
+            async def attempt() -> httpx.Response:
+                return await send_with_retries(
+                    send, limiter=self.limiter, rng=self._rng, stats=self.retry_stats
+                )
+
+            try:
+                r = await attempt()
+            except ProviderRejected as e:
+                if e.status != 400 or "response_format" not in e.body:
+                    raise
+                body = {k: v for k, v in body.items() if k != "response_format"}
+                mode = "unsupported"
+                self.structured_output_unsupported += 1
+                r = await attempt()
+        return self.parse_reply(r.json(), from_wire, mode)

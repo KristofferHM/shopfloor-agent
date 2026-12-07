@@ -176,3 +176,131 @@ def test_wire_names_are_one_to_one() -> None:
     assert wire_names(["a.b", "c"]) == {"a.b": "a_b", "c": "c"}
     with pytest.raises(ProviderError, match="unambiguous"):
         wire_names(["a.b", "a_b"])
+
+
+# -- structured output, through an in-memory transport (no network) -------------------------------
+
+SCHEMA = {"type": "object", "properties": {"sufficient_data": {"type": "boolean"}}}
+ANSWER_TEXT = json.dumps({"sufficient_data": False, "insufficient_reason": "nothing on record"})
+
+
+def completion(content: str = ANSWER_TEXT) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-test",
+        "model": "some/model",
+        "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+
+
+class Endpoint:
+    """Answers each request with the next (status, json) pair and keeps every request body."""
+
+    def __init__(self, *answers: tuple[int, Any]) -> None:
+        self.answers = list(answers)
+        self.bodies: list[dict[str, Any]] = []
+
+    def __call__(self, request: Any) -> Any:
+        import httpx
+
+        self.bodies.append(json.loads(request.content))
+        status, payload = self.answers.pop(0)
+        return httpx.Response(status, json=payload)
+
+
+def offline_provider(endpoint: Endpoint) -> NvidiaProvider:
+    import httpx
+
+    from shopfloor.agent.providers import RateLimiter
+
+    now = [0.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return NvidiaProvider(
+        {KEY_ENV: FAKE_KEY, MODEL_ENV: "some/model"},
+        transport=httpx.MockTransport(endpoint),
+        limiter=RateLimiter(clock=lambda: now[0], sleep=fake_sleep),
+    )
+
+
+def complete_offline(provider: NvidiaProvider) -> Any:
+    async def main() -> Any:
+        return await provider.complete(
+            [{"role": "user", "content": "hi"}], TOOLS, SCHEMA, max_tokens=50
+        )
+
+    return anyio.run(main)
+
+
+def test_response_format_is_sent_with_the_tools() -> None:
+    endpoint = Endpoint((200, completion()))
+    reply = complete_offline(offline_provider(endpoint))
+    (body,) = endpoint.bodies
+    assert body["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "triage_answer", "schema": SCHEMA},
+    }
+    assert [t["function"]["name"] for t in body["tools"]] == ["lot_genealogy", "erp_create_order"]
+    assert reply.structured_output == "json_schema" and reply.content == ANSWER_TEXT
+
+
+def test_a_400_naming_response_format_is_retried_once_without_it() -> None:
+    refusal = {"error": "response_format json_schema is not supported with tools"}
+    endpoint = Endpoint((400, refusal), (200, completion()))
+    provider = offline_provider(endpoint)
+    reply = complete_offline(provider)
+    assert len(endpoint.bodies) == 2
+    assert "response_format" in endpoint.bodies[0] and "response_format" not in endpoint.bodies[1]
+    assert endpoint.bodies[1]["model"] == endpoint.bodies[0]["model"] == "some/model"
+    assert endpoint.bodies[1]["tools"] == endpoint.bodies[0]["tools"]
+    assert reply.structured_output == "unsupported"
+    assert provider.throttle_report()["structured_output_unsupported"] == 1
+
+
+def test_the_downgrade_is_tried_only_once() -> None:
+    refusal = {"error": "bad response_format"}
+    endpoint = Endpoint((400, refusal), (400, refusal), (200, completion()))
+    with pytest.raises(ProviderError, match="HTTP 400"):
+        complete_offline(offline_provider(endpoint))
+    assert len(endpoint.bodies) == 2
+
+
+def test_any_other_400_is_not_retried() -> None:
+    endpoint = Endpoint((400, {"error": "messages: too long"}), (200, completion()))
+    with pytest.raises(ProviderError, match="HTTP 400"):
+        complete_offline(offline_provider(endpoint))
+    assert len(endpoint.bodies) == 1
+
+
+def test_the_downgrade_is_recorded_in_the_run_trace() -> None:
+    from types import SimpleNamespace
+
+    from shopfloor.agent.loop import StopReason, run_agent
+
+    class NoTools:
+        async def list_tools(self) -> Any:
+            return SimpleNamespace(tools=[])
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            raise AssertionError("no tool is called")
+
+    notification = {
+        "notification_id": "QN-TEST",
+        "source": "qc",
+        "lot_id": "GP-0000-001",
+        "reported_at": "2026-01-01T00:00:00",
+        "text": "scratches",
+    }
+    endpoint = Endpoint((400, {"error": "response_format unsupported"}), (200, completion()))
+    provider = offline_provider(endpoint)
+
+    async def main() -> Any:
+        return await run_agent(notification, provider, NoTools(), None)  # type: ignore[arg-type]
+
+    result = anyio.run(main)
+    assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert result.trace.structured_output == "unsupported"
+    assert result.trace.steps[0]["structured_output"] == "unsupported"
+    assert endpoint.bodies[0]["response_format"]["json_schema"]["schema"]["title"] == "Answer"
