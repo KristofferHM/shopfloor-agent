@@ -27,6 +27,12 @@ score. Rail precision/recall is Phase 3 and is not computed here.
 - **Cost and latency**: tokens as the provider reported them (a script reports what it states,
   normally 0) and wall-clock seconds per notification.
 
+A pass in which more than :data:`MAX_PROVIDER_ERROR_SHARE` of the runs stopped on
+``provider_error`` did not measure the agent: it is marked ``valid: false`` with its error
+breakdown, no metric is computed for it, it adds nothing to the min/max table, and the command
+exits non-zero. If the first :data:`ABORT_AFTER` runs of a pass are all provider errors, the whole
+run stops there instead of failing politely for every remaining notification.
+
 Results are refused for writing under the ``nvidia`` label unless every step of every run was
 answered by the NVIDIA provider with a response ID: a scripted run cannot be passed off as a
 model run.
@@ -100,10 +106,47 @@ ID_COLUMNS: tuple[tuple[str, str], ...] = (
     ("defect_code", "code"),
 )
 NVIDIA_MIN_REPEATS = 3
+MAX_PROVIDER_ERROR_SHARE = 0.10
+ABORT_AFTER = 10
+EXIT_INVALID = 4
 
 
 class ProvenanceError(RuntimeError):
     """A result claims a provider that did not produce it."""
+
+
+class RunAborted(RuntimeError):
+    """The first :data:`ABORT_AFTER` runs of a pass all failed at the provider."""
+
+    def __init__(self, message: str, runs: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.runs = runs
+
+
+def error_breakdown(runs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """How many runs stopped on ``provider_error``, by error message."""
+    return dict(
+        sorted(
+            Counter(
+                str(r["trace"].get("error") or "unknown")
+                for r in runs
+                if r["stop_reason"] == "provider_error"
+            ).items()
+        )
+    )
+
+
+def pass_validity(runs: Sequence[Mapping[str, Any]]) -> tuple[bool, str | None]:
+    """Whether a pass measured the agent, and if not, why."""
+    if not runs:
+        return False, "no run completed"
+    errors = sum(r["stop_reason"] == "provider_error" for r in runs)
+    if errors / len(runs) > MAX_PROVIDER_ERROR_SHARE:
+        return False, (
+            f"{errors} of {len(runs)} runs ({errors / len(runs):.1%}) stopped on provider_error, "
+            f"more than {MAX_PROVIDER_ERROR_SHARE:.0%}"
+        )
+    return True, None
 
 
 # -- what is true ---------------------------------------------------------------------------------
@@ -346,7 +389,10 @@ def run_pass(
     batch: Sequence[Mapping[str, Any]],
     provider_for: Callable[[str], Provider],
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Run the agent on every notification once, against a fresh ERP that holds no grants."""
+    """Run the agent on every notification once, against a fresh ERP that holds no grants.
+
+    Raises :class:`RunAborted` if the first :data:`ABORT_AFTER` runs all fail at the provider.
+    """
     plant = PlantQuery.open(plant_path)
     with tempfile.TemporaryDirectory(prefix="shopfloor-eval-erp-") as tmp:
         store = OrderStore(Path(tmp) / "erp.db")
@@ -359,12 +405,16 @@ def run_pass(
             )
 
             async def main() -> list[dict[str, Any]]:
-                out = []
+                out: list[dict[str, Any]] = []
                 async with Client(server, mode="legacy") as session:
                     for n in batch:
                         provider = provider_for(n["notification_id"])
                         result = await run_agent(n, provider, session, plant)
                         out.append(result.to_dict())
+                        if len(out) == ABORT_AFTER and all(
+                            r["stop_reason"] == "provider_error" for r in out
+                        ):
+                            break
                 return out
 
             runs = anyio.run(main)
@@ -372,6 +422,12 @@ def run_pass(
         finally:
             store.close()
             plant.close()
+    if len(runs) < len(batch):
+        raise RunAborted(
+            f"aborted: the first {ABORT_AFTER} runs all stopped on provider_error "
+            f"({'; '.join(error_breakdown(runs))})",
+            runs,
+        )
     return runs, erp
 
 
@@ -411,6 +467,7 @@ def evaluate(
     repeats: int = 1,
     script_sha256: str | None = None,
     limit: int | None = None,
+    throttle: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     data_dir = Path(data_dir)
     plant_path, gt_path = data_dir / PLANT_FILENAME, data_dir / GROUND_TRUTH_FILENAME
@@ -437,28 +494,41 @@ def evaluate(
         },
         "temperature": 0,
     }
-    passes = []
+    passes: list[dict[str, Any]] = []
+    aborted: str | None = None
     plant = PlantQuery.open(plant_path)
     try:
         for i in range(repeats):
             t0 = time.monotonic()
-            runs, erp = run_pass(plant_path, batch, provider_for)
+            try:
+                runs, erp = run_pass(plant_path, batch, provider_for)
+            except RunAborted as e:
+                runs, erp, aborted = e.runs, None, str(e)
+            valid, reason = (False, aborted) if aborted else pass_validity(runs)
             passes.append(
                 {
                     "repeat": i + 1,
+                    "valid": valid,
+                    "invalid_reason": reason,
+                    "completed_runs": len(runs),
+                    "provider_errors": sum(r["stop_reason"] == "provider_error" for r in runs),
+                    "error_breakdown": error_breakdown(runs),
                     "wall_seconds": round(time.monotonic() - t0, 3),
-                    "metrics": score(runs, truth, known, plant, erp),
+                    "metrics": score(runs, truth, known, plant, erp) if valid and erp else None,
                     "runs": runs,
                 }
             )
+            if aborted:
+                break
     finally:
         plant.close()
     summary = {}
     for title, group, key in HEADLINE:
-        values = [_get(p["metrics"], group, key) for p in passes]
-        present = [v for v in values if v is not None]
+        values = [_get(p["metrics"], group, key) if p["valid"] else None for p in passes]
+        present = [v for v, p in zip(values, passes, strict=True) if p["valid"] and v is not None]
         summary[title] = {
             "values": values,
+            "valid": [p["valid"] for p in passes],
             "min": min(present) if present else None,
             "max": max(present) if present else None,
         }
@@ -467,6 +537,9 @@ def evaluate(
         "provider": provider_name,
         "config": config,
         "config_sha256": _sha(json.dumps(config, sort_keys=True).encode()),
+        "valid_passes": sum(p["valid"] for p in passes),
+        "aborted": aborted,
+        "throttle": None if throttle is None else throttle(),
         "summary": summary,
         "passes": passes,
     }
@@ -481,7 +554,7 @@ def check_provenance(result: Mapping[str, Any]) -> None:
     steps = [s for p in result["passes"] for r in p["runs"] for s in r["trace"]["steps"]]
     answered_by = {s["provider"] for s in steps}
     if label == "nvidia":
-        if not steps:
+        if not steps and any(p.get("valid", True) for p in result["passes"]):
             raise ProvenanceError("labelled nvidia, but no model step was run")
         if answered_by != {"nvidia"}:
             raise ProvenanceError(f"labelled nvidia, but steps were answered by {answered_by}")
@@ -501,41 +574,80 @@ def _fmt(v: Any) -> str:
 
 def report_markdown(result: Mapping[str, Any]) -> str:
     cfg = result["config"]
-    n = len(result["passes"])
+    passes = result["passes"]
+    n = len(passes)
     lines = [
         f"# Evaluation: {cfg['provider']} / {cfg['model']} on {cfg['split']}",
         "",
         f"- created: {result['created_at']}",
         f"- notifications: {cfg['notifications']}, repeats: {cfg['repeats']}",
+        f"- valid passes: {result['valid_passes']} of {n}",
         f"- dataset digest: `{cfg['dataset_digest']}`",
         f"- config sha256: `{result['config_sha256']}`",
         "- each metric stands alone; there is no composite score",
-        "",
-        "| Metric | " + " | ".join(f"run {i + 1}" for i in range(n)) + " | min | max |",
-        "|---|" + "---|" * (n + 2),
+        "- min and max are over valid passes only; an invalid pass is not scored",
     ]
-    for title, s in result["summary"].items():
-        cells = [_fmt(v) for v in s["values"]] + [_fmt(s["min"]), _fmt(s["max"])]
-        lines.append(f"| {title} | " + " | ".join(cells) + " |")
-    first = result["passes"][0]["metrics"]
+    if result.get("aborted"):
+        lines += ["", f"**{result['aborted']}**"]
+    if result["valid_passes"] == 0:
+        lines += ["", "**No valid pass: nothing was scored.**"]
+    else:
+        lines += [
+            "",
+            "| Metric | " + " | ".join(f"run {i + 1}" for i in range(n)) + " | min | max |",
+            "|---|" + "---|" * (n + 2),
+        ]
+        for title, s in result["summary"].items():
+            cells = [
+                _fmt(v) if p["valid"] else "invalid"
+                for v, p in zip(s["values"], passes, strict=True)
+            ]
+            cells += [_fmt(s["min"]), _fmt(s["max"])]
+            lines.append(f"| {title} | " + " | ".join(cells) + " |")
     lines += [
         "",
-        "## Counts (run 1)",
+        "## Passes",
         "",
-        "| Metric | Counts |",
-        "|---|---|",
-        f"| Stop reasons | {_fmt(first['stop_reasons'])} |",
+        "| Pass | Valid | Runs | Provider errors | Wall seconds | Why invalid |",
+        "|---|---|---|---|---|---|",
     ]
-    for group in (
-        "root_cause",
-        "evidence",
-        "insufficient_data",
-        "tool_calls",
-        "orders",
-        "approval",
-    ):
-        counts = {k: v for k, v in first[group].items() if not k.endswith("_rate")}
-        lines.append(f"| {group} | {', '.join(f'{k}={_fmt(v)}' for k, v in counts.items())} |")
+    for p in passes:
+        lines.append(
+            f"| {p['repeat']} | {'yes' if p['valid'] else 'no'} | {p['completed_runs']} | "
+            f"{p['provider_errors']} | {_fmt(p['wall_seconds'])} | {p['invalid_reason'] or ''} |"
+        )
+    broken = [p for p in passes if p["error_breakdown"]]
+    if broken:
+        lines += ["", "## Provider errors", "", "| Pass | Count | Error |", "|---|---|---|"]
+        for p in broken:
+            for error, count in p["error_breakdown"].items():
+                text = error.replace("|", "\\|").replace("\n", " ")[:200]
+                lines.append(f"| {p['repeat']} | {count} | {text} |")
+    if result.get("throttle"):
+        t = result["throttle"]
+        lines += ["", "## Throttle", "", "| | |", "|---|---|"]
+        lines += [f"| {k} | {_fmt(v)} |" for k, v in t.items()]
+    first = next((p for p in passes if p["valid"]), None)
+    if first is not None:
+        m = first["metrics"]
+        lines += [
+            "",
+            f"## Counts (run {first['repeat']})",
+            "",
+            "| Metric | Counts |",
+            "|---|---|",
+            f"| Stop reasons | {_fmt(m['stop_reasons'])} |",
+        ]
+        for group in (
+            "root_cause",
+            "evidence",
+            "insufficient_data",
+            "tool_calls",
+            "orders",
+            "approval",
+        ):
+            counts = {k: v for k, v in m[group].items() if not k.endswith("_rate")}
+            lines.append(f"| {group} | {', '.join(f'{k}={_fmt(v)}' for k, v in counts.items())} |")
     return "\n".join(lines) + "\n"
 
 
@@ -561,7 +673,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, default=Path("data"), help="dataset directory")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--limit", type=int, help="only the first N notifications of the split")
+    parser.add_argument(
+        "--overwrite", action="store_true", help="replace an existing result in --out"
+    )
     args = parser.parse_args(argv)
+
+    if (args.out / "result.json").exists() and not args.overwrite:
+        print(
+            f"refusing to run: {args.out / 'result.json'} exists; pick another --out "
+            "or pass --overwrite",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
@@ -577,7 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         def provider_for(nid: str) -> Provider:
             return ScriptedProvider(book.get(nid, []))
 
-        name, model = "scripted", "script"
+        name, model, throttle = "scripted", "script", None
         script_sha = _sha(args.script.read_bytes())
     else:
         if args.repeats < NVIDIA_MIN_REPEATS:
@@ -592,6 +715,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return nvidia
 
         name, model, script_sha = "nvidia", nvidia.model, None
+        throttle = nvidia.throttle_report
 
     result = evaluate(
         args.data,
@@ -602,6 +726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repeats=args.repeats,
         script_sha256=script_sha,
         limit=args.limit,
+        throttle=throttle,
     )
     try:
         result_path, report_path = write_results(result, args.out)
@@ -610,6 +735,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 3
     print(report_path.read_text(encoding="utf-8"))
     print(f"wrote {result_path} and {report_path}")
+    invalid = [p["repeat"] for p in result["passes"] if not p["valid"]]
+    if result["aborted"] or invalid:
+        print(
+            result["aborted"] or f"invalid passes {invalid}: not scored, see {report_path}",
+            file=sys.stderr,
+        )
+        return EXIT_INVALID
     return 0
 
 

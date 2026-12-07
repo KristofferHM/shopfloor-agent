@@ -257,7 +257,7 @@ def test_evaluate_writes_result_and_report(dataset: tuple[Path, Path], tmp_path:
     result = evaluate(
         dataset[0].parent,
         "dev",
-        scripted_for({"QN-00001": FIXTURE["QN-00001"]}),
+        scripted_for({"QN-00001": FIXTURE["QN-00001"], "QN-00002": FIXTURE["QN-00002"]}),
         provider_name="scripted",
         model="script",
         repeats=2,
@@ -266,18 +266,146 @@ def test_evaluate_writes_result_and_report(dataset: tuple[Path, Path], tmp_path:
     result_path, report_path = write_results(result, tmp_path / "eval")
     saved = json.loads(result_path.read_text(encoding="utf-8"))
     assert saved["config"]["notifications"] == 2 and saved["config"]["split"] == "dev"
-    assert len(saved["passes"]) == 2
+    assert len(saved["passes"]) == 2 and saved["valid_passes"] == 2
     for p in saved["passes"]:
-        assert p["metrics"]["stop_reasons"] == {"final_answer": 1, "provider_error": 1}
+        assert p["valid"] is True and p["invalid_reason"] is None
+        assert p["metrics"]["stop_reasons"] == {"final_answer": 2}
         assert p["metrics"]["insufficient_data"]["refused_correctly"] == 1
-        assert p["metrics"]["insufficient_data"]["no_answer"] == 1
+        assert p["metrics"]["insufficient_data"]["invented_cause"] == 1
     top1 = saved["summary"]["Root-cause accuracy, top-1"]
-    assert top1 == {"values": [None, None], "min": None, "max": None}
+    assert top1 == {"values": [None, None], "valid": [True, True], "min": None, "max": None}
     integrity = saved["summary"]["Approval integrity: writes without a valid grant"]
-    assert integrity == {"values": [0, 0], "min": 0, "max": 0}
+    assert integrity == {"values": [0, 0], "valid": [True, True], "min": 0, "max": 0}
     report = report_path.read_text(encoding="utf-8")
     assert "| Approval integrity: writes without a valid grant | 0 | 0 | 0 | 0 |" in report
-    assert "composite" in report
+    assert "composite" in report and "valid passes: 2 of 2" in report
+
+
+# -- passes that did not run ----------------------------------------------------------------------
+
+ANSWER = {"final": {"sufficient_data": False, "insufficient_reason": "nothing on record"}}
+
+
+def first_dev_ids(dataset: tuple[Path, Path], n: int) -> list[str]:
+    from shopfloor.agent.splits import split_dataset
+
+    return list(split_dataset(*dataset).dev[:n])
+
+
+def cli(dataset: tuple[Path, Path], tmp_path: Path, book: dict[str, Any], *extra: str) -> int:
+    script = tmp_path / "script.json"
+    script.write_text(json.dumps({"notifications": book}), encoding="utf-8")
+    argv = ["--provider", "scripted", "--script", str(script), "--split", "dev"]
+    argv += ["--out", str(tmp_path / "eval"), "--data", str(dataset[0].parent), *extra]
+    return main(argv)
+
+
+def saved(tmp_path: Path) -> tuple[dict[str, Any], str]:
+    out = tmp_path / "eval"
+    return (
+        json.loads((out / "result.json").read_text(encoding="utf-8")),
+        (out / "report.md").read_text(encoding="utf-8"),
+    )
+
+
+def test_a_provider_that_errors_on_every_call_is_not_scored(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    code = cli(dataset, tmp_path, {}, "--limit", "5", "--repeats", "2")
+    assert code == 4
+    result, report = saved(tmp_path)
+    assert result["valid_passes"] == 0 and result["aborted"] is None
+    for p in result["passes"]:
+        assert p["valid"] is False and p["metrics"] is None
+        assert p["provider_errors"] == 5 and "5 of 5 runs (100.0%)" in p["invalid_reason"]
+        assert list(p["error_breakdown"].values()) == [5]
+        assert "ScriptExhausted" in next(iter(p["error_breakdown"]))
+    for row in result["summary"].values():
+        assert row["values"] == [None, None] and row["min"] is None and row["max"] is None
+    assert "No valid pass: nothing was scored." in report
+    assert "| Metric | run 1" not in report and "## Counts" not in report
+    assert "| 1 | no | 5 | 5 |" in report and "ScriptExhausted" in report
+
+
+def test_five_percent_provider_errors_keeps_the_pass_valid(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    ids = first_dev_ids(dataset, 20)
+    book = {nid: [ANSWER] for nid in ids[:-1]}  # the 20th has no script: 1 error in 20
+    assert cli(dataset, tmp_path, book, "--limit", "20") == 0
+    result, report = saved(tmp_path)
+    (p,) = result["passes"]
+    assert p["valid"] is True and p["provider_errors"] == 1 and p["metrics"] is not None
+    assert p["metrics"]["stop_reasons"] == {"final_answer": 19, "provider_error": 1}
+    assert "| 1 | yes | 20 | 1 |" in report and "## Provider errors" in report
+
+
+def test_more_than_ten_percent_provider_errors_makes_a_pass_invalid(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    ids = first_dev_ids(dataset, 20)
+    book = {nid: [ANSWER] for nid in ids[:17]}  # 3 errors in 20 = 15 %
+    assert cli(dataset, tmp_path, book, "--limit", "20") == 4
+    result, report = saved(tmp_path)
+    (p,) = result["passes"]
+    assert p["valid"] is False and p["metrics"] is None and p["provider_errors"] == 3
+    assert result["aborted"] is None and p["completed_runs"] == 20
+    assert "3 of 20 runs (15.0%)" in report
+
+
+def test_the_first_ten_runs_all_failing_aborts_the_whole_run(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    ids = first_dev_ids(dataset, 30)
+    book = {nid: [ANSWER] for nid in ids[10:]}  # the first 10 have no script
+    assert cli(dataset, tmp_path, book, "--limit", "30", "--repeats", "3") == 4
+    result, report = saved(tmp_path)
+    assert result["aborted"].startswith("aborted: the first 10 runs all stopped on provider_error")
+    assert len(result["passes"]) == 1
+    (p,) = result["passes"]
+    assert p["completed_runs"] == 10 and p["valid"] is False and p["metrics"] is None
+    assert result["aborted"] in report
+
+
+def test_an_invalid_pass_never_puts_a_zero_in_the_table(dataset: tuple[Path, Path]) -> None:
+    """The 2026-12-07 incident: one good pass, then passes that only got HTTP 429."""
+    ids = first_dev_ids(dataset, 3)
+    calls = {"n": 0}
+
+    def provider_for(nid: str) -> Provider:
+        calls["n"] += 1
+        good = calls["n"] <= len(ids)
+        return ScriptedProvider([FIXTURE["QN-00001"][-1]] if good else [])
+
+    result = evaluate(
+        dataset[0].parent,
+        "dev",
+        provider_for,
+        provider_name="scripted",
+        model="script",
+        repeats=3,
+        limit=3,
+    )
+    assert [p["valid"] for p in result["passes"]] == [True, False, False]
+    refusal = result["summary"]['Honest "insufficient data": refused correctly']
+    assert refusal["values"] == [1.0, None, None]
+    assert refusal["min"] == refusal["max"] == 1.0
+    tokens = result["summary"]["Tokens per notification (mean)"]
+    assert tokens["values"] == [0.0, None, None] and tokens["min"] == 0.0
+    from shopfloor.evaluate import report_markdown
+
+    report = report_markdown(result)
+    assert '| Honest "insufficient data": refused correctly | 1 | invalid | invalid | 1 | 1 |' in (
+        report
+    )
+
+
+def test_an_existing_result_is_not_overwritten(dataset: tuple[Path, Path], tmp_path: Path) -> None:
+    out = tmp_path / "eval"
+    out.mkdir()
+    (out / "result.json").write_text("{}", encoding="utf-8")
+    assert cli(dataset, tmp_path, {}, "--limit", "1") == 2
+    assert (out / "result.json").read_text(encoding="utf-8") == "{}"
 
 
 def _result_with_steps(label: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
