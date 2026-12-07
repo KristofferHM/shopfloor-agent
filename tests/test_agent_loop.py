@@ -553,3 +553,15 @@ def test_the_answer_schema_goes_to_the_provider_only_for_a_text_repair(h: Harnes
     assert [c["response_schema"] for c in provider.calls] == [None, None, ANSWER_SCHEMA]
     _, provider = h.run([submit({"sufficient_data": True}), submit(DIAGNOSIS)])
     assert [c["response_schema"] for c in provider.calls] == [None, None]
+
+
+@pytest.mark.parametrize("spelled", ["None", "null", "", " NULL "])
+def test_a_null_draft_order_spelled_as_text_is_no_draft_order(spelled: str) -> None:
+    answer, why = parse_answer(json.dumps(INSUFFICIENT | {"draft_order": spelled}))
+    assert why is None and answer is not None and answer.draft_order is None
+
+
+@pytest.mark.parametrize("bad", ["quarantine", "none please", 0, ["GP-2616-002"]])
+def test_any_other_non_object_draft_order_is_still_rejected(bad: Any) -> None:
+    answer, why = parse_answer(json.dumps(INSUFFICIENT | {"draft_order": bad}))
+    assert answer is None and "draft_order" in (why or "")

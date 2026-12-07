@@ -43,7 +43,14 @@ import json
 import time
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from shopfloor.agent.providers import ModelReply, Provider, ProviderError, ToolCall
 from shopfloor.erp.decisions import AGENT_IDENTITY, GrantRule, Refusal
@@ -125,6 +132,16 @@ class Answer(BaseModel):
         description="Record IDs from tool results that support the causes.",
     )
     draft_order: DraftOrder | None = None
+
+    @field_validator("draft_order", mode="before")
+    @classmethod
+    def _null_spelled_as_text(cls, value: Any) -> Any:
+        """Read the strings "None", "null" and "" as no draft order. In a 2026-12-07 smoke test
+        8 of 9 rejected submissions failed only on ``"draft_order": "None"``. Any other value that
+        is not an object is still rejected."""
+        if isinstance(value, str) and value.strip().lower() in ("none", "null", ""):
+            return None
+        return value
 
     @model_validator(mode="after")
     def _consistent(self) -> Answer:
