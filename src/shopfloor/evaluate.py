@@ -506,7 +506,7 @@ def evaluate(
         },
         "temperature": 0,
         "terminal_tool": SUBMIT_TOOL,
-        "response_format": "json_schema",
+        "response_format": "repair_only",
     }
     passes: list[dict[str, Any]] = []
     aborted: str | None = None

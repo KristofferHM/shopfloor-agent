@@ -293,7 +293,11 @@ def test_the_downgrade_is_recorded_in_the_run_trace() -> None:
         "reported_at": "2026-01-01T00:00:00",
         "text": "scratches",
     }
-    endpoint = Endpoint((400, {"error": "response_format unsupported"}), (200, completion()))
+    endpoint = Endpoint(
+        (200, completion("not an answer")),  # malformed text: the next call is a repair
+        (400, {"error": "response_format unsupported"}),
+        (200, completion()),
+    )
     provider = offline_provider(endpoint)
 
     async def main() -> Any:
@@ -301,6 +305,23 @@ def test_the_downgrade_is_recorded_in_the_run_trace() -> None:
 
     result = anyio.run(main)
     assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert len(endpoint.bodies) == 3
+    assert "response_format" not in endpoint.bodies[0]
+    assert endpoint.bodies[1]["response_format"]["json_schema"]["schema"]["title"] == "Answer"
+    assert "response_format" not in endpoint.bodies[2]
+    assert [s["structured_output"] for s in result.trace.steps] == [None, "unsupported"]
     assert result.trace.structured_output == "unsupported"
-    assert result.trace.steps[0]["structured_output"] == "unsupported"
-    assert endpoint.bodies[0]["response_format"]["json_schema"]["schema"]["title"] == "Answer"
+
+
+def test_no_schema_means_no_response_format() -> None:
+    endpoint = Endpoint((200, completion()))
+    provider = offline_provider(endpoint)
+
+    async def main() -> Any:
+        return await provider.complete(
+            [{"role": "user", "content": "hi"}], TOOLS, None, max_tokens=50
+        )
+
+    reply = anyio.run(main)
+    assert "response_format" not in endpoint.bodies[0]
+    assert reply.structured_output is None

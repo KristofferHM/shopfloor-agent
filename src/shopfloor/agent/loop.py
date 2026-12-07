@@ -26,6 +26,12 @@ conclude. After step ``MAX_STEPS - 2`` the model is told that two steps remain. 
 ``erp.create_order`` with no grant token is refused here and never sent to the ERP. A draft order in
 the answer is checked against the ERP's own order validation and is dropped, with the reason in the
 trace, if the ERP would refuse it.
+
+The answer schema goes to the provider as ``response_schema`` (``response_format`` on the wire)
+only for the one repair call after a malformed *text* answer; every other call passes ``None``. On
+2026-12-07 a 5-notification smoke test on nemotron-3.5-lightning-30b-a3b sent it with the tools on
+every call: the endpoint accepted it, and the model made no tool call in any of 15 runs. Forced
+JSON output and tool calls do not mix there, and ``submit_answer`` already carries the schema.
 """
 
 from __future__ import annotations
@@ -242,13 +248,14 @@ When to stop: two consecutive lookups on the same branch that return no records 
 insufficient_reason naming what is missing. If the records do not support a cause, do the same. \
 Do not guess.
 
-Worked example of a refusal (illustrative IDs, not in this plant). Notification on lot \
-GP-0000-001: "scratches on two pads, handling suspected". lot_genealogy up shows parent sheet \
-SH-0000-001; tests_for_lot GP-0000-001 returns "results": []; tests_for_lot SH-0000-001 returns \
-"results": []. That is the finding. Call submit_answer with:
-{{"sufficient_data": false, "insufficient_reason": "No test results for GP-0000-001 or its parent \
-sheet SH-0000-001, and the plant data holds no handling records", "causes": [], \
-"evidence": ["GP-0000-001", "SH-0000-001"]}}
+Worked example of a refusal. The <...> parts are placeholders: use the real IDs from your own \
+tool results, never these. Notification on lot <lot_id>: "scratches on two pads, handling \
+suspected". lot_genealogy up shows parent sheet <parent_lot_id>; tests_for_lot <lot_id> returns \
+"results": []; tests_for_lot <parent_lot_id> returns "results": []. That is the finding. Call \
+submit_answer with:
+{{"sufficient_data": false, "insufficient_reason": "No test results for <lot_id> or its parent \
+sheet <parent_lot_id>, and the plant data holds no handling records", "causes": [], \
+"evidence": ["<lot_id>", "<parent_lot_id>"]}}
 
 You may propose a draft order (quarantine, retest, rework, replacement production, supplier \
 complaint) in draft_order; it is only a proposal. Do not call erp.create_order unless a human \
@@ -443,6 +450,7 @@ async def run_agent(
         return stop(StopReason.FINAL_ANSWER, answer)
 
     retried = False
+    repair_schema: dict[str, Any] | None = None
     executed = 0
     duplicates_in_a_row = 0
     for step in range(1, MAX_STEPS + 1):
@@ -454,11 +462,12 @@ async def run_agent(
         t0 = clock()
         try:
             reply: ModelReply = await provider.complete(
-                messages, tools, ANSWER_SCHEMA, max_tokens=MAX_TOKENS_PER_CALL
+                messages, tools, repair_schema, max_tokens=MAX_TOKENS_PER_CALL
             )
         except ProviderError as e:
             trace.error = f"{type(e).__name__}: {e}"
             return stop(StopReason.PROVIDER_ERROR)
+        repair_schema = None
         trace.prompt_tokens += reply.usage.prompt_tokens
         trace.completion_tokens += reply.usage.completion_tokens
         if reply.structured_output is not None and trace.structured_output != "unsupported":
@@ -597,6 +606,7 @@ async def run_agent(
             if retried:
                 return stop(StopReason.MALFORMED_OUTPUT)
             retried = True
+            repair_schema = ANSWER_SCHEMA
             messages.append(
                 {
                     "role": "user",

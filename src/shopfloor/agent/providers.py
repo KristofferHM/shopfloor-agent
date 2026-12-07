@@ -95,7 +95,7 @@ class Provider(Protocol):
         self,
         messages: Sequence[Message],
         tools: Sequence[Mapping[str, Any]],
-        response_schema: Mapping[str, Any],
+        response_schema: Mapping[str, Any] | None,
         *,
         max_tokens: int,
     ) -> ModelReply: ...
@@ -168,7 +168,7 @@ class ScriptedProvider:
         self,
         messages: Sequence[Message],
         tools: Sequence[Mapping[str, Any]],
-        response_schema: Mapping[str, Any],
+        response_schema: Mapping[str, Any] | None,
         *,
         max_tokens: int,
     ) -> ModelReply:
@@ -424,12 +424,13 @@ class NvidiaProvider:
     Every request goes through :data:`SHARED_LIMITER` (35 a minute for the whole process) and
     :func:`send_with_retries`; only exhausted retries or a client error raise.
 
-    ``response_schema`` is sent as ``response_format`` (``json_schema``) together with the tools.
-    The endpoint was checked to accept both in one request on 2026-12-07 (HTTP 200 with a body that
-    matched the schema). If it still answers HTTP 400 naming ``response_format``, that one call is
-    repeated once without it and the reply is marked ``structured_output="unsupported"``, so the
-    downgrade shows in the trace. The loop validates every answer either way. Nothing here falls
-    back to another model or endpoint.
+    A ``response_schema`` the caller passes is sent as ``response_format`` (``json_schema``)
+    together with the tools; ``None`` sends none. The endpoint accepted both in one request on
+    2026-12-07 (HTTP 200 with a body that matched the schema), but with it the model then made no
+    tool calls, so the loop passes one only for a repair call (see :mod:`shopfloor.agent.loop`).
+    If the endpoint answers HTTP 400 naming ``response_format``, that one call is repeated once
+    without it and the reply is marked ``structured_output="unsupported"``, so the downgrade shows
+    in the trace. Nothing here falls back to another model or endpoint.
     """
 
     name = "nvidia"
@@ -565,14 +566,14 @@ class NvidiaProvider:
         self,
         messages: Sequence[Message],
         tools: Sequence[Mapping[str, Any]],
-        response_schema: Mapping[str, Any],
+        response_schema: Mapping[str, Any] | None,
         *,
         max_tokens: int,
     ) -> ModelReply:
         body, from_wire = self.build_request(
             messages, tools, max_tokens=max_tokens, response_schema=response_schema
         )
-        mode = "json_schema"
+        mode = None if response_schema is None else "json_schema"
         async with httpx.AsyncClient(
             base_url=self.base_url, timeout=self.timeout, transport=self._transport
         ) as http:

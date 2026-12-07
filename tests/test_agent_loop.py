@@ -214,7 +214,7 @@ def test_a_correct_diagnosis_path(h: Harness) -> None:
     assert [c["outcome"] for c in result.trace.tool_calls] == ["ok", "ok"]
     assert result.trace.prompt_tokens == 6400 and result.trace.completion_tokens == 150
     assert len(result.trace.steps) == 3 and all(s["seconds"] >= 0 for s in result.trace.steps)
-    assert provider.calls[0]["response_schema"] == ANSWER_SCHEMA
+    assert [c["response_schema"] for c in provider.calls] == [None, None, None]
     assert provider.calls[0]["max_tokens"] == MAX_TOKENS_PER_CALL
     assert provider.calls[2]["messages"][-1]["role"] == "tool"
     assert h.erp.requests == []
@@ -538,5 +538,18 @@ def test_the_prompt_holds_the_stopping_rule_and_a_worked_refusal(h: Harness) -> 
     example = system[system.index('{"sufficient_data": false') :].split("\n\n")[0]
     refusal = Answer.model_validate_json(example)
     assert refusal.sufficient_data is False and refusal.causes == []
+    assert refusal.evidence == ["<lot_id>", "<parent_lot_id>"]
+    assert "GP-0000-001" not in system and "SH-0000-001" not in system
     assert "submit_answer: it ends the run" in system
     assert "produces no answer at all" in system
+
+
+def test_the_answer_schema_goes_to_the_provider_only_for_a_text_repair(h: Harness) -> None:
+    """Sent on every call it stopped the model calling tools (smoke test, 2026-12-07)."""
+    result, provider = h.run(
+        [{"tool_calls": [genealogy()]}, {"content": "MX-02, surely"}, {"final": DIAGNOSIS}]
+    )
+    assert result.stop_reason is StopReason.FINAL_ANSWER
+    assert [c["response_schema"] for c in provider.calls] == [None, None, ANSWER_SCHEMA]
+    _, provider = h.run([submit({"sufficient_data": True}), submit(DIAGNOSIS)])
+    assert [c["response_schema"] for c in provider.calls] == [None, None]
