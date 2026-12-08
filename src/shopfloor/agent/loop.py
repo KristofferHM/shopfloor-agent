@@ -230,10 +230,29 @@ async def advertised_tools(session: ToolSession) -> list[dict[str, Any]]:
 
 SUBMIT_TOOL = "submit_answer"
 SUBMIT_DESCRIPTION = "Submit the final triage answer. This ends the run."
-NUDGE = (
+PROMPT_VARIANTS = ("legacy", "neutral", "catalogue")
+"""``legacy`` is the P2B-A2 prompt, kept so that run stays reproducible. ``neutral`` changes only
+the budget nudge. ``catalogue`` is ``neutral`` plus :data:`CATALOGUE_PREAMBLE`."""
+DEFAULT_PROMPT_VARIANT = "neutral"
+
+LEGACY_NUDGE = (
     "Two steps remain. If the records do not support a cause, call submit_answer with "
     "sufficient_data false now."
 )
+NEUTRAL_NUDGE = (
+    "Two steps remain. Conclude with the cause the records best support, or refuse only if a "
+    "required record is missing, and name that record."
+)
+NUDGES = {"legacy": LEGACY_NUDGE, "neutral": NEUTRAL_NUDGE, "catalogue": NEUTRAL_NUDGE}
+
+CATALOGUE_PREAMBLE = """\
+Before you search, fix the hypothesis space. Call defect_catalogue and decide which catalogue \
+defect the notification describes. The cause must be one of the typical_causes listed for that \
+defect: choose the one the records point to, then find the lot or machine that carries it and \
+cite the records that show it. "No findable cause" is not one of the typical causes; reach it \
+only by submitting sufficient_data false with insufficient_reason naming the missing record.
+
+"""
 CONCLUDE = (
     "You have repeated an identical call twice in a row; the records will not change. "
     "Conclude now: call submit_answer."
@@ -284,6 +303,17 @@ with the answer as one JSON object) produces no answer at all. The answer schema
 """
 
 
+def system_prompt(variant: str = DEFAULT_PROMPT_VARIANT) -> str:
+    """The system message for a prompt variant. ``legacy`` and ``neutral`` share it."""
+    if variant not in PROMPT_VARIANTS:
+        raise ValueError(f"unknown prompt variant {variant!r}; one of {PROMPT_VARIANTS}")
+    text = SYSTEM_PROMPT.format(schema=json.dumps(ANSWER_SCHEMA))
+    if variant == "catalogue":
+        anchor = "When to stop:"
+        text = text.replace(anchor, CATALOGUE_PREAMBLE + anchor, 1)
+    return text
+
+
 def _text(result: Any) -> str:
     return "\n".join(getattr(c, "text", "") for c in (result.content or ())).strip()
 
@@ -315,6 +345,7 @@ class Trace:
     structured_output: str | None = None
     """``json_schema`` if the provider sent the answer schema as ``response_format``,
     ``unsupported`` if the endpoint refused it for at least one call; ``None`` for scripts."""
+    prompt_variant: str = DEFAULT_PROMPT_VARIANT
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in vars(self).items()}
@@ -432,8 +463,10 @@ async def run_agent(
     plant: PlantQuery,
     *,
     clock: Callable[[], float] = time.monotonic,
+    prompt_variant: str = DEFAULT_PROMPT_VARIANT,
 ) -> RunResult:
     """Triage one notification. Never raises for anything the model or a tool does."""
+    prompt, nudge = system_prompt(prompt_variant), NUDGES[prompt_variant]
     run = _Run(notification, provider, session, plant, clock)
     mcp_tools = await advertised_tools(session)
     known = {t["function"]["name"] for t in mcp_tools}
@@ -445,9 +478,8 @@ async def run_agent(
         tools=[t["function"]["name"] for t in tools],
     )
     messages = trace.messages
-    messages.append(
-        {"role": "system", "content": SYSTEM_PROMPT.format(schema=json.dumps(ANSWER_SCHEMA))}
-    )
+    trace.prompt_variant = prompt_variant
+    messages.append({"role": "system", "content": prompt})
     messages.append({"role": "user", "content": notification_message(notification)})
 
     def stop(reason: StopReason, answer: Answer | None = None) -> RunResult:
@@ -472,7 +504,7 @@ async def run_agent(
     duplicates_in_a_row = 0
     for step in range(1, MAX_STEPS + 1):
         if step == MAX_STEPS - 1:
-            messages.append({"role": "system", "content": NUDGE})
+            messages.append({"role": "system", "content": nudge})
             trace.nudged_before_step = step
         if run.elapsed() >= MAX_SECONDS:
             return stop(StopReason.MAX_SECONDS)

@@ -19,18 +19,23 @@ import pytest
 
 from shopfloor.agent.loop import (
     ANSWER_SCHEMA,
+    CATALOGUE_PREAMBLE,
     CONCLUDE,
+    LEGACY_NUDGE,
     MAX_SECONDS,
     MAX_STEPS,
     MAX_TOKENS_PER_CALL,
     MAX_TOOL_CALLS,
-    NUDGE,
+    NEUTRAL_NUDGE,
+    NUDGES,
+    PROMPT_VARIANTS,
     SUBMIT_TOOL,
     Answer,
     RunResult,
     StopReason,
     parse_answer,
     run_agent,
+    system_prompt,
 )
 from shopfloor.agent.providers import ScriptedProvider
 from shopfloor.erp.client import OrdersClient
@@ -128,6 +133,7 @@ class Harness:
         script: list[dict[str, Any]],
         nid: str = "QN-00141",
         clock: Callable[[], float] | None = None,
+        prompt_variant: str | None = None,
     ) -> tuple[RunResult, ScriptedProvider]:
         provider = ScriptedProvider(script)
         n = self.notification(nid)
@@ -135,7 +141,9 @@ class Harness:
         async def main() -> RunResult:
             async with Client(self.server, mode="legacy") as client:
                 session = CountingSession(client)
-                kwargs = {} if clock is None else {"clock": clock}
+                kwargs: dict[str, Any] = {} if clock is None else {"clock": clock}
+                if prompt_variant is not None:
+                    kwargs["prompt_variant"] = prompt_variant
                 try:
                     return await run_agent(n, provider, session, self.plant, **kwargs)
                 finally:
@@ -508,14 +516,13 @@ def test_two_duplicates_in_a_row_tell_the_model_to_conclude(h: Harness) -> None:
 # -- the budget nudge -----------------------------------------------------------------------------
 
 
-def test_the_budget_nudge_comes_after_step_max_steps_minus_two(h: Harness) -> None:
-    result, provider = h.run([{"tool_calls": [c]} for c in distinct_calls(MAX_STEPS)])
-    assert result.stop_reason is StopReason.MAX_STEPS
-    nudge = {"role": "system", "content": NUDGE}
-    assert NUDGE == (
-        "Two steps remain. If the records do not support a cause, call submit_answer with "
-        "sufficient_data false now."
+@pytest.mark.parametrize("variant", PROMPT_VARIANTS)
+def test_the_budget_nudge_comes_after_step_max_steps_minus_two(h: Harness, variant: str) -> None:
+    result, provider = h.run(
+        [{"tool_calls": [c]} for c in distinct_calls(MAX_STEPS)], prompt_variant=variant
     )
+    assert result.stop_reason is StopReason.MAX_STEPS
+    nudge = {"role": "system", "content": NUDGES[variant]}
     before = MAX_STEPS - 2  # the provider call after which two steps remain
     assert all(nudge not in c["messages"] for c in provider.calls[:before])
     assert provider.calls[before]["messages"][-1] == nudge
@@ -565,3 +572,61 @@ def test_a_null_draft_order_spelled_as_text_is_no_draft_order(spelled: str) -> N
 def test_any_other_non_object_draft_order_is_still_rejected(bad: Any) -> None:
     answer, why = parse_answer(json.dumps(INSUFFICIENT | {"draft_order": bad}))
     assert answer is None and "draft_order" in (why or "")
+
+
+# -- prompt variants ------------------------------------------------------------------------------
+
+
+OLD_NUDGE = (
+    "Two steps remain. If the records do not support a cause, call submit_answer with "
+    "sufficient_data false now."
+)
+
+
+def test_the_legacy_variant_keeps_the_old_wording_and_the_new_ones_do_not() -> None:
+    assert LEGACY_NUDGE == OLD_NUDGE == NUDGES["legacy"]
+    for variant in ("neutral", "catalogue"):
+        assert NUDGES[variant] == NEUTRAL_NUDGE
+        assert "sufficient_data" not in NUDGES[variant]
+        assert "submit_answer" not in NUDGES[variant]
+        assert OLD_NUDGE not in system_prompt(variant)
+    assert NEUTRAL_NUDGE == (
+        "Two steps remain. Conclude with the cause the records best support, or refuse only if "
+        "a required record is missing, and name that record."
+    )
+
+
+def test_only_the_catalogue_variant_carries_the_catalogue_preamble() -> None:
+    legacy, neutral, catalogue = (system_prompt(v) for v in ("legacy", "neutral", "catalogue"))
+    assert legacy == neutral
+    assert CATALOGUE_PREAMBLE not in neutral
+    assert catalogue == neutral.replace("When to stop:", CATALOGUE_PREAMBLE + "When to stop:")
+    assert catalogue.index(CATALOGUE_PREAMBLE) < catalogue.index("When to stop:")
+    assert "typical_causes" in CATALOGUE_PREAMBLE
+    assert '"No findable cause" is not one of the typical causes' in CATALOGUE_PREAMBLE
+
+
+def test_no_prompt_names_a_ground_truth_fault() -> None:
+    """The catalogue arm points at the agent's own tool, never at the hidden fault table."""
+    hidden = ("F01", "F07", "filler_moisture", "mixer_blade_wear", "degasser_vacuum_loss")
+    for variant in PROMPT_VARIANTS:
+        text = system_prompt(variant) + NUDGES[variant]
+        assert not any(h in text for h in hidden)
+
+
+@pytest.mark.parametrize("variant", PROMPT_VARIANTS)
+def test_the_run_uses_and_records_its_variant(h: Harness, variant: str) -> None:
+    result, provider = h.run([submit(DIAGNOSIS)], prompt_variant=variant)
+    assert provider.calls[0]["messages"][0] == {"role": "system", "content": system_prompt(variant)}
+    assert result.trace.prompt_variant == variant
+
+
+def test_the_default_variant_is_neutral(h: Harness) -> None:
+    result, provider = h.run([submit(DIAGNOSIS)])
+    assert result.trace.prompt_variant == "neutral"
+    assert provider.calls[0]["messages"][0]["content"] == system_prompt("neutral")
+
+
+def test_an_unknown_variant_is_refused() -> None:
+    with pytest.raises(ValueError, match="unknown prompt variant"):
+        system_prompt("bold")
