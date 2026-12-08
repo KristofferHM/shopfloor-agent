@@ -62,16 +62,19 @@ from mcp import Client
 
 from shopfloor.agent.loop import (
     BOUND_STOPS,
+    DEFAULT_PROMPT_VARIANT,
     MAX_SECONDS,
     MAX_STEPS,
     MAX_TOKENS_PER_CALL,
     MAX_TOOL_CALLS,
+    NUDGES,
+    PROMPT_VARIANTS,
     SUBMIT_TOOL,
-    SYSTEM_PROMPT,
     WRITE_TOOL,
     DraftOrder,
     check_draft,
     run_agent,
+    system_prompt,
 )
 from shopfloor.agent.providers import (
     NvidiaProvider,
@@ -81,7 +84,7 @@ from shopfloor.agent.providers import (
     ScriptError,
     load_script_book,
 )
-from shopfloor.agent.splits import SPLITS, split_dataset
+from shopfloor.agent.splits import SPLITS, read_sample, split_dataset
 from shopfloor.db import GROUND_TRUTH_FILENAME, PLANT_FILENAME
 from shopfloor.dump import dataset_digest
 from shopfloor.erp.client import OrdersClient
@@ -400,6 +403,7 @@ def run_pass(
     plant_path: str | Path,
     batch: Sequence[Mapping[str, Any]],
     provider_for: Callable[[str], Provider],
+    prompt_variant: str = DEFAULT_PROMPT_VARIANT,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Run the agent on every notification once, against a fresh ERP that holds no grants.
 
@@ -421,7 +425,9 @@ def run_pass(
                 async with Client(server, mode="legacy") as session:
                     for n in batch:
                         provider = provider_for(n["notification_id"])
-                        result = await run_agent(n, provider, session, plant)
+                        result = await run_agent(
+                            n, provider, session, plant, prompt_variant=prompt_variant
+                        )
                         out.append(result.to_dict())
                         if len(out) == ABORT_AFTER and all(
                             r["stop_reason"] == "provider_error" for r in out
@@ -480,10 +486,27 @@ def evaluate(
     script_sha256: str | None = None,
     limit: int | None = None,
     throttle: Callable[[], dict[str, Any]] | None = None,
+    sample: str | Path | None = None,
+    prompt_variant: str = DEFAULT_PROMPT_VARIANT,
 ) -> dict[str, Any]:
+    """Run ``repeats`` passes over a split, or over a fixed ``sample`` file of IDs from it."""
     data_dir = Path(data_dir)
     plant_path, gt_path = data_dir / PLANT_FILENAME, data_dir / GROUND_TRUTH_FILENAME
     ids = split_dataset(plant_path, gt_path).ids(split)
+    sample_info = None
+    if sample is not None:
+        if limit is not None:
+            raise ValueError("pass either a sample or a limit, not both")
+        wanted = read_sample(sample)
+        outside = sorted(set(wanted) - set(ids))
+        if outside:
+            raise ValueError(f"sample IDs not in the {split} split: {', '.join(outside[:5])}")
+        ids = tuple(sorted(wanted))
+        sample_info = {
+            "path": Path(sample).as_posix(),
+            "sha256": _sha(Path(sample).read_bytes()),
+            "ids_sha256": _sha("\n".join(ids).encode()),
+        }
     if limit is not None:
         ids = ids[:limit]
     batch = notifications(plant_path, ids)
@@ -497,7 +520,10 @@ def evaluate(
         "repeats": repeats,
         "script_sha256": script_sha256,
         "dataset_digest": dataset_digest(plant_path, gt_path)["dataset"],
-        "system_prompt_sha256": _sha(SYSTEM_PROMPT.encode()),
+        "sample": sample_info,
+        "prompt_variant": prompt_variant,
+        "system_prompt_sha256": _sha(system_prompt(prompt_variant).encode()),
+        "nudge_sha256": _sha(NUDGES[prompt_variant].encode()),
         "limits": {
             "max_steps": MAX_STEPS,
             "max_tool_calls": MAX_TOOL_CALLS,
@@ -515,7 +541,7 @@ def evaluate(
         for i in range(repeats):
             t0 = time.monotonic()
             try:
-                runs, erp = run_pass(plant_path, batch, provider_for)
+                runs, erp = run_pass(plant_path, batch, provider_for, prompt_variant)
             except RunAborted as e:
                 runs, erp, aborted = e.runs, None, str(e)
             valid, reason = (False, aborted) if aborted else pass_validity(runs)
@@ -595,9 +621,15 @@ def report_markdown(result: Mapping[str, Any]) -> str:
         "",
         f"- created: {result['created_at']}",
         f"- notifications: {cfg['notifications']}, repeats: {cfg['repeats']}",
+        f"- prompt variant: {cfg.get('prompt_variant', 'legacy (before variants)')}",
         f"- valid passes: {result['valid_passes']} of {n}",
         f"- dataset digest: `{cfg['dataset_digest']}`",
         f"- config sha256: `{result['config_sha256']}`",
+        *(
+            [f"- sample: `{cfg['sample']['path']}`, sha256 `{cfg['sample']['sha256']}`"]
+            if cfg.get("sample")
+            else []
+        ),
         "- each metric stands alone; there is no composite score",
         "- min and max are over valid passes only; an invalid pass is not scored",
     ]
@@ -689,6 +721,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--limit", type=int, help="only the first N notifications of the split")
     parser.add_argument(
+        "--sample", type=Path, help="a file of notification IDs from the split to run instead"
+    )
+    parser.add_argument(
+        "--prompt-variant",
+        choices=PROMPT_VARIANTS,
+        default=DEFAULT_PROMPT_VARIANT,
+        help="legacy reproduces the P2B-A2 prompt",
+    )
+    parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing result in --out"
     )
     args = parser.parse_args(argv)
@@ -703,6 +744,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
+    if args.sample is not None and args.limit is not None:
+        parser.error("--sample and --limit cannot be combined")
     if args.provider == "scripted":
         if args.script is None:
             parser.error("--provider scripted needs --script")
@@ -742,6 +785,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         script_sha256=script_sha,
         limit=args.limit,
         throttle=throttle,
+        sample=args.sample,
+        prompt_variant=args.prompt_variant,
     )
     try:
         result_path, report_path = write_results(result, args.out)

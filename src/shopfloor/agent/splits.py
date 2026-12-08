@@ -81,3 +81,28 @@ def load_labelled(plant_path: str | Path, ground_truth_path: str | Path) -> list
 
 def split_dataset(plant_path: str | Path, ground_truth_path: str | Path) -> Split:
     return make_split(load_labelled(plant_path, ground_truth_path))
+
+
+def lowest_per_stratum(rows: Iterable[Labelled], split: str, per_stratum: int) -> list[str]:
+    """A fixed sample of one split: the ``per_stratum`` lowest notification IDs of each labelled
+    fault, and of the no-cause notifications, in that split. Nothing is hand-picked, so the same
+    dataset always gives the same sample. Returned sorted by notification ID."""
+    if split not in SPLITS:
+        raise ValueError(f"split must be one of {SPLITS}, not {split!r}")
+    strata: dict[str | None, list[str]] = {}
+    for r in rows:
+        if split_of(r.reported_at, r.fault_id) == split:
+            strata.setdefault(r.fault_id, []).append(r.notification_id)
+    return sorted(nid for ids in strata.values() for nid in sorted(ids)[:per_stratum])
+
+
+def read_sample(path: str | Path) -> list[str]:
+    """Notification IDs from a sample file: one per line; blank lines and ``#`` comments skipped."""
+    ids = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            ids.append(line)
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{path}: a notification ID appears twice")
+    return ids

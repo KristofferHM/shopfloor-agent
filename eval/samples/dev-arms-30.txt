@@ -1,0 +1,33 @@
+# The 2B-A3 arm sample: the 6 lowest notification IDs of each stratum of the dev split
+# (faults F01, F03, F04, F06 and no findable cause), seed-7 dataset e4df0bf5...dddb.
+# Regenerate with shopfloor.agent.splits.lowest_per_stratum(rows, 'dev', 6); a test checks it.
+QN-00001
+QN-00002
+QN-00003
+QN-00004
+QN-00005
+QN-00006
+QN-00016
+QN-00017
+QN-00018
+QN-00019
+QN-00020
+QN-00021
+QN-00097
+QN-00099
+QN-00101
+QN-00102
+QN-00103
+QN-00104
+QN-00157
+QN-00158
+QN-00159
+QN-00160
+QN-00161
+QN-00162
+QN-00240
+QN-00241
+QN-00243
+QN-00244
+QN-00245
+QN-00246

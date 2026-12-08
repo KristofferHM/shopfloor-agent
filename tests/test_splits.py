@@ -13,7 +13,9 @@ from shopfloor.agent.splits import (
     HELDOUT_FAULTS,
     Labelled,
     load_labelled,
+    lowest_per_stratum,
     make_split,
+    read_sample,
     split_dataset,
     split_of,
 )
@@ -90,3 +92,36 @@ def test_seed7_split_sizes(labelled: list[Labelled], dataset: tuple[Path, Path])
     assert split.ids("dev") == split.dev
     with pytest.raises(ValueError, match="split must be one of"):
         split.ids("train")
+
+
+# -- the fixed arm sample -------------------------------------------------------------------------
+
+SAMPLE = Path(__file__).resolve().parents[1] / "eval" / "samples" / "dev-arms-30.txt"
+
+
+def test_the_committed_arm_sample_is_the_lowest_six_per_dev_stratum(
+    labelled: list[Labelled],
+) -> None:
+    assert read_sample(SAMPLE) == lowest_per_stratum(labelled, "dev", 6)
+
+
+def test_the_arm_sample_has_six_of_each_dev_fault_and_six_without_a_cause(
+    labelled: list[Labelled],
+) -> None:
+    label = {r.notification_id: r.fault_id for r in labelled}
+    sample = read_sample(SAMPLE)
+    assert Counter(label[n] for n in sample) == {"F01": 6, "F03": 6, "F04": 6, "F06": 6, None: 6}
+    dev = set(make_split(labelled).dev)
+    assert set(sample) <= dev
+    for stratum in ("F01", None):
+        rest = sorted(n for n in dev if label[n] == stratum and n not in sample)
+        assert max(n for n in sample if label[n] == stratum) < rest[0]
+
+
+def test_a_sample_file_skips_comments_and_refuses_duplicates(tmp_path: Path) -> None:
+    f = tmp_path / "s.txt"
+    f.write_text("# head\nQN-00002\n\nQN-00001  # note\n", encoding="utf-8")
+    assert read_sample(f) == ["QN-00002", "QN-00001"]
+    f.write_text("QN-00001\nQN-00001\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="twice"):
+        read_sample(f)

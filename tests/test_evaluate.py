@@ -476,3 +476,67 @@ def test_protocol_counts(scored: tuple[dict[str, Any], list[dict[str, Any]]]) ->
         "told_to_conclude": 1,
         "structured_output": {"None": 5},
     }
+
+
+# -- the arm sample and prompt variants -----------------------------------------------------------
+
+
+def test_cli_runs_a_sample_file_with_a_prompt_variant(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_text("# two\nQN-00002\nQN-00001\n", encoding="utf-8")
+    book = {"QN-00001": FIXTURE["QN-00001"], "QN-00002": FIXTURE["QN-00002"]}
+    argv = ("--sample", str(sample), "--prompt-variant", "catalogue")
+    assert cli(dataset, tmp_path, book, *argv) == 0
+    result, report = saved(tmp_path)
+    cfg = result["config"]
+    assert cfg["prompt_variant"] == "catalogue" and cfg["notifications"] == 2
+    assert cfg["sample"]["path"].endswith("sample.txt") and len(cfg["sample"]["sha256"]) == 64
+    runs = result["passes"][0]["runs"]
+    assert [r["notification_id"] for r in runs] == ["QN-00001", "QN-00002"]
+    assert {r["trace"]["prompt_variant"] for r in runs} == {"catalogue"}
+    assert "prompt variant: catalogue" in report and cfg["sample"]["sha256"] in report
+
+
+def test_the_variant_is_in_the_config(dataset: tuple[Path, Path]) -> None:
+    book = {"QN-00001": FIXTURE["QN-00001"]}
+    cfg = {
+        v: evaluate(
+            dataset[0].parent,
+            "dev",
+            scripted_for(book),
+            provider_name="scripted",
+            model="script",
+            limit=1,
+            prompt_variant=v,
+        )["config"]
+        for v in ("legacy", "neutral", "catalogue")
+    }
+    assert cfg["legacy"]["system_prompt_sha256"] == cfg["neutral"]["system_prompt_sha256"]
+    assert cfg["legacy"]["nudge_sha256"] != cfg["neutral"]["nudge_sha256"]
+    assert cfg["neutral"]["nudge_sha256"] == cfg["catalogue"]["nudge_sha256"]
+    assert cfg["neutral"]["system_prompt_sha256"] != cfg["catalogue"]["system_prompt_sha256"]
+
+
+def test_a_sample_must_come_from_the_split(dataset: tuple[Path, Path], tmp_path: Path) -> None:
+    from shopfloor.agent.splits import split_dataset
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text(split_dataset(*dataset).heldout[0] + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not in the dev split"):
+        evaluate(
+            dataset[0].parent,
+            "dev",
+            scripted_for({}),
+            provider_name="scripted",
+            model="script",
+            sample=sample,
+        )
+
+
+def test_sample_and_limit_cannot_be_combined(dataset: tuple[Path, Path], tmp_path: Path) -> None:
+    sample = tmp_path / "sample.txt"
+    sample.write_text("QN-00001\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        cli(dataset, tmp_path, {}, "--sample", str(sample), "--limit", "1")
