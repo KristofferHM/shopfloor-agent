@@ -1,0 +1,114 @@
+"""The P2B-A3 comparison and its pre-registered decision rule."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from shopfloor.arms import Pooled, names_a_record, pool, select, verdict
+from shopfloor.evaluate import Truth, record_ids
+from shopfloor.query import PlantQuery
+
+KNOWN = frozenset({"GP-2616-002", "SH-2616-001", "MX-02"})
+
+
+def arm(label: str, **kw: Any) -> Pooled:
+    base: dict[str, Any] = {
+        "passes": 3,
+        "passes_total": 3,
+        "labelled": 72,
+        "top1": 12,
+        "refused_on_labelled": 10,
+        "no_cause": 18,
+        "refused_correctly": 16,
+        "invented_cause": 0,
+    }
+    return Pooled(label, **(base | kw))
+
+
+V2 = arm("v2", top1=0, refused_on_labelled=25, refused_correctly=16, invented_cause=0)
+
+
+def test_a_refusal_names_a_record_only_if_the_record_exists() -> None:
+    assert names_a_record("No test results for GP-2616-002 or its parent SH-2616-001", KNOWN)
+    assert names_a_record("mixer MX-02 has no maintenance log", KNOWN)
+    assert not names_a_record("no test results for GP-9999-001", KNOWN)
+    assert not names_a_record("the records do not support a cause", KNOWN)
+    assert not names_a_record(None, KNOWN)
+
+
+def test_an_arm_that_meets_every_condition_passes() -> None:
+    v = verdict(arm("neutral"), V2)
+    assert v.passes and v.reasons == ()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"top1": 8}, "top-1"),  # 8/72 = 0.111, not above 0.115
+        ({"refused_on_labelled": 15}, "refusals on labelled"),  # 15/72 = 0.208
+        ({"refused_correctly": 15}, "refused correctly"),
+        ({"invented_cause": 1}, "invented a cause"),
+        ({"passes": 2}, "passes valid"),
+    ],
+)
+def test_each_condition_alone_fails_an_arm(change: dict[str, Any], reason: str) -> None:
+    v = verdict(arm("neutral", **change), V2)
+    assert not v.passes
+    assert len(v.reasons) == 1 and reason in v.reasons[0]
+
+
+def test_the_bars_are_strict() -> None:
+    assert arm("a", top1=9).top1_rate == 0.125  # above 0.115
+    assert verdict(arm("a", top1=9), V2).passes
+    assert not verdict(arm("a", refused_on_labelled=0, labelled=0), V2).passes
+
+
+def test_selection_prefers_top1_then_fewer_refusals_then_neutral() -> None:
+    arms = {
+        "neutral": arm("neutral", top1=12, refused_on_labelled=10),
+        "catalogue": arm("catalogue", top1=14, refused_on_labelled=12),
+    }
+    verdicts = [verdict(a, V2) for a in arms.values()]
+    assert select(verdicts, arms) == "catalogue"
+    arms["catalogue"] = arm("catalogue", top1=12, refused_on_labelled=9)
+    assert select([verdict(a, V2) for a in arms.values()], arms) == "catalogue"
+    arms["catalogue"] = arm("catalogue", top1=12, refused_on_labelled=10)
+    assert select([verdict(a, V2) for a in arms.values()], arms) == "neutral"
+    arms["neutral"] = arm("neutral", top1=1)
+    arms["catalogue"] = arm("catalogue", top1=1)
+    assert select([verdict(a, V2) for a in arms.values()], arms) is None
+
+
+def test_pool_rescoring_matches_the_harness_on_the_sample(dataset: tuple[Path, Path]) -> None:
+    plant_path, gt_path = dataset
+    truth = Truth.load(gt_path)
+    known = record_ids(plant_path)
+    sample = ["QN-00001", "QN-00016"]
+    no_cause, labelled = sample
+    answer_none = {"sufficient_data": False, "insufficient_reason": "nothing", "causes": []}
+
+    def run(nid: str, answer: Any, stop: str = "final_answer") -> dict[str, Any]:
+        trace = {"tool_calls": [], "prompt_tokens": 10, "completion_tokens": 2, "seconds": 1.0}
+        return {"notification_id": nid, "stop_reason": stop, "answer": answer, "trace": trace}
+
+    passes = [
+        {
+            "repeat": i,
+            "valid": True,
+            "runs": [run(no_cause, answer_none), run(labelled, None, "max_steps")],
+        }
+        for i in (1, 2)
+    ] + [{"repeat": 3, "valid": False, "runs": []}]
+    plant = PlantQuery.open(plant_path)
+    try:
+        p = pool("x", {"passes": passes}, sample, truth, known, plant)
+    finally:
+        plant.close()
+    assert (p.passes, p.passes_total, p.runs) == (2, 3, 4)
+    assert (p.no_cause, p.refused_correctly, p.labelled, p.top1) == (2, 2, 2, 0)
+    assert (p.refusals, p.refusals_naming_a_record) == (2, 0)
+    assert p.stop_reasons == {"final_answer": 2, "max_steps": 2} and p.within_budget == 2
+    assert p.nudged is None

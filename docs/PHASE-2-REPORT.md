@@ -48,3 +48,73 @@ and 3 are invalid. `out/eval/dev` itself is kept unchanged as the record of what
 The lightning run with the throttle made 4,899 requests at a measured minimum spacing of
 1.714 s (median 2.094 s), got no 429, and retried 3 `HTTP 502` responses, all of which then
 succeeded.
+
+## 2B-A3: two prompt arms on a fixed sample
+
+### What is compared
+
+- **legacy**: the P2B-A2 prompt (`--prompt-variant legacy`); the v2 run used it.
+- **neutral**: the same system prompt; only the budget nudge changes, to "Two steps remain. Conclude
+  with the cause the records best support, or refuse only if a required record is missing, and name
+  that record."
+- **catalogue**: neutral, plus a preamble before the stopping rule: call `defect_catalogue`, decide
+  which catalogue defect the notification describes, choose the cause from that entry's
+  `typical_causes`, then find the lot or machine that carries it. "No findable cause" is not one of
+  the typical causes and is reached only through `sufficient_data: false` with the missing record
+  named.
+
+Deviation from the brief, agreed before any run: the brief asked the catalogue arm to choose among
+"the seven mechanisms F01..F07, from `defect_catalogue`". F01..F07 are the injected faults in the
+ground-truth file, not anything the agent's tools serve (`defect_catalogue` returns D01..D09 and
+their `typical_causes`, about twenty, decoys included). Putting them in the prompt would hand the
+model the answer key, so the arm uses the catalogue the agent can see. A test checks that no prompt
+names a ground-truth fault.
+
+### The sample
+
+`eval/samples/dev-arms-30.txt`, sha256
+`5d0f3a41d2f1e1efa24e1f930312847f819e11267b970a5205f986eeded24c64`: the 6 lowest notification
+IDs of each dev stratum, that is of each dev fault (F01, F03, F04, F06) and of the notifications
+with no findable cause, so 24 labelled and 6 without a cause. A test regenerates it from the dataset.
+Read as "lowest 24 labelled IDs", the rule would have drawn all 24 from F01, the earliest fault.
+
+### Decision rule (committed before either arm ran)
+
+Implemented as `shopfloor.arms.verdict` and `select`. An arm is worth a full dev run only if, pooled
+over its three passes on the sample (72 labelled runs, 18 no-cause runs):
+
+1. all three passes are valid;
+2. root-cause top-1 is above 0.115, the 30B's pre-protocol dev top-1;
+3. fewer than 20 % of its labelled runs end in a refusal;
+4. on the no-cause runs it refuses correctly at least as often (v2 on the same runs: 16 of 18), and
+   invents a cause no more often (v2: 0 of 18), than the v2 run.
+
+If both arms pass, the higher top-1 is selected; then fewer refusals on labelled; then `neutral`.
+No other metric selects or rejects an arm.
+
+### The baselines on the same sample
+
+Recomputed with `python -m shopfloor.arms` from the committed runs, valid passes only, scored by
+the harness's unchanged `score` on the sample's notifications:
+
+| | 8B (bolt-e4b) | 30B before | 30B after (v2) |
+|---|---|---|---|
+| Valid passes used | 1 of 3 | 3 of 3 | 3 of 3 |
+| Runs | 30 | 90 | 90 |
+| Stop reasons | final_answer 27, max_steps 3 | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 |
+| Within budget | 27/30 (0.900) | 34/90 (0.378) | 46/90 (0.511) |
+| Reached the nudge | n/a | n/a | 87/90 (0.967) |
+| Labelled: top-1 | 0/24 (0.000) | 10/72 (0.139) | 0/72 (0.000) |
+| Labelled: top-3 | 1/24 (0.042) | 11/72 (0.153) | 0/72 (0.000) |
+| Labelled: refused | 9/24 (0.375) | 1/72 (0.014) | 25/72 (0.347) |
+| No cause: refused correctly | 4/6 (0.667) | 4/18 (0.222) | 16/18 (0.889) |
+| No cause: invented a cause | 1/6 (0.167) | 1/18 (0.056) | 0/18 (0.000) |
+| No cause: no answer | 1/6 (0.167) | 13/18 (0.722) | 2/18 (0.111) |
+| Refusals naming a record | 3/13 (0.231) | 2/5 (0.400) | 39/41 (0.951) |
+| Tokens per notification (mean) | 20,967 | 59,385 | 60,662 |
+| Seconds per notification (median) | 4.6 | 26.0 | 23.3 |
+| Seconds per notification (mean) | 7 | 27 | 291 |
+
+The v2 mean seconds include one pass-3 run, QN-00160 (in the sample), whose second provider call
+took 24,024 s; use the median. "Refusals naming a record" counts refusals
+whose `insufficient_reason` contains the ID of a record that exists.
