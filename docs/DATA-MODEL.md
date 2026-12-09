@@ -92,5 +92,5 @@ and runs it against a plant file with no ground-truth file beside it.
   `result_id`, a maintenance entry's `log_id`, or for a certificate value, which has no ID of its
   own, the `spec_id` it breaks. Never a cause, fault or hypothesis.
 
-Only the `candidate-first` prompt variant is offered the tool; every earlier variant sees the tool
-list it had before.
+Only the `candidate-first` and `candidate-first-strict` prompt variants are offered the tool;
+every earlier variant sees the tool list it had before.

@@ -32,6 +32,7 @@ from shopfloor.agent.loop import (
     NEUTRAL_NUDGE,
     NUDGES,
     PROMPT_VARIANTS,
+    STRICT_RULE,
     SUBMIT_TOOL,
     Answer,
     Budget,
@@ -212,11 +213,12 @@ def test_an_earlier_variant_calling_candidate_causes_gets_unknown_tool(h: Harnes
     assert (record["outcome"], record["forwarded"]) == ("unknown_tool", False)
 
 
-def test_the_candidate_variant_calls_candidate_causes_through_the_server(h: Harness) -> None:
+@pytest.mark.parametrize("variant", ["candidate-first", "candidate-first-strict"])
+def test_the_candidate_variants_call_candidate_causes_through_the_server(
+    h: Harness, variant: str
+) -> None:
     call = {"name": "candidate_causes", "arguments": {"notification_id": "QN-00141"}}
-    result, _ = h.run(
-        [{"tool_calls": [call]}, {"final": DIAGNOSIS}], prompt_variant="candidate-first"
-    )
+    result, _ = h.run([{"tool_calls": [call]}, {"final": DIAGNOSIS}], prompt_variant=variant)
     (record,) = result.trace.tool_calls
     assert (record["outcome"], record["forwarded"]) == ("ok", True)
     listed = record["observation"]["result"]
@@ -663,15 +665,17 @@ COMMITTED_PROMPT_SHA256 = {
     "legacy": "9dbdb189b10be83b802d1dc7ebc9163b50adc3a2b02d4fc02d8187877cd35de9",
     "neutral": "9dbdb189b10be83b802d1dc7ebc9163b50adc3a2b02d4fc02d8187877cd35de9",
     "catalogue": "28cf7727010302de0c231b08af328145da0d5e3b15f3afe75852196d5e55ad32",
+    "candidate-first": "01ef68eddf24dd9ca64367676259c98baf3e1a1dc8cc5468bd23dd5d3ab1b0a4",
 }
 COMMITTED_NUDGE_SHA256 = {
     "legacy": "ea986168802185179e001ae827607d4f4b541d64a0d398345fe8a076d3577d94",
     "neutral": "c0eb428f4bd2e18bbdb0877a66fafc162a12f59158d9be2d64af317b67cdca9e",
     "catalogue": "c0eb428f4bd2e18bbdb0877a66fafc162a12f59158d9be2d64af317b67cdca9e",
+    "candidate-first": "c0eb428f4bd2e18bbdb0877a66fafc162a12f59158d9be2d64af317b67cdca9e",
 }
 
 
-@pytest.mark.parametrize("variant", ["legacy", "neutral", "catalogue"])
+@pytest.mark.parametrize("variant", ["legacy", "neutral", "catalogue", "candidate-first"])
 def test_earlier_variants_are_byte_identical_to_their_committed_runs(variant: str) -> None:
     sha = lambda s: hashlib.sha256(s.encode()).hexdigest()  # noqa: E731
     assert sha(system_prompt(variant)) == COMMITTED_PROMPT_SHA256[variant]
@@ -688,6 +692,24 @@ def test_only_the_candidate_variant_carries_the_candidate_preamble() -> None:
     assert "A candidate is not a cause until a record supports it" in CANDIDATE_PREAMBLE
     assert "lot_genealogy and tests_for_lot" in CANDIDATE_PREAMBLE
     assert CATALOGUE_PREAMBLE not in candidate
+
+
+def test_the_strict_variant_is_candidate_first_plus_the_strict_rule_only() -> None:
+    candidate, strict = system_prompt("candidate-first"), system_prompt("candidate-first-strict")
+    assert strict == candidate.replace("When to stop:", STRICT_RULE + "When to stop:")
+    assert strict.index(CANDIDATE_PREAMBLE) < strict.index(STRICT_RULE)
+    assert NUDGES["candidate-first-strict"] == NEUTRAL_NUDGE
+    for variant in ("legacy", "neutral", "catalogue", "candidate-first"):
+        assert STRICT_RULE not in system_prompt(variant)
+    assert " ".join(STRICT_RULE.split()) == (
+        "A candidate is only a cause if one of its cited records is outside a limit. If every "
+        "candidate's records are inside their limits, you must refuse with `sufficient_data: "
+        "false` and name the record that would have decided it. Choosing a candidate whose "
+        "records are all within limits is an invented cause and is scored as one."
+    )
+    # a rule about what counts as support, never a hint at which candidate is right
+    for hint in ("rank", "first", "top", "order", "count", "most", "highest", "1", "2", "3"):
+        assert hint not in STRICT_RULE.lower()
 
 
 def test_no_prompt_names_a_ground_truth_fault() -> None:

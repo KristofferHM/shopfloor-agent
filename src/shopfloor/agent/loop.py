@@ -258,13 +258,17 @@ async def advertised_tools(session: ToolSession) -> list[dict[str, Any]]:
 
 SUBMIT_TOOL = "submit_answer"
 SUBMIT_DESCRIPTION = "Submit the final triage answer. This ends the run."
-PROMPT_VARIANTS = ("legacy", "neutral", "catalogue", "candidate-first")
+PROMPT_VARIANTS = ("legacy", "neutral", "catalogue", "candidate-first", "candidate-first-strict")
 """``legacy`` is the P2B-A2 prompt, kept so that run stays reproducible. ``neutral`` changes only
 the budget nudge. ``catalogue`` is ``neutral`` plus :data:`CATALOGUE_PREAMBLE`.
 ``candidate-first`` is ``neutral`` plus :data:`CANDIDATE_PREAMBLE`, and it is the only variant
-offered the :data:`CANDIDATE_TOOL`: every other variant sees exactly the tool list it saw before."""
+offered the :data:`CANDIDATE_TOOL` (with ``candidate-first-strict``): every other variant sees
+exactly the tool list it saw before. ``candidate-first-strict`` is ``candidate-first`` plus
+:data:`STRICT_RULE` (Phase 2C-2), and nothing else."""
 CANDIDATE_TOOL = "candidate_causes"
 CANDIDATE_VARIANT = "candidate-first"
+STRICT_VARIANT = "candidate-first-strict"
+CANDIDATE_VARIANTS = (CANDIDATE_VARIANT, STRICT_VARIANT)
 DEFAULT_PROMPT_VARIANT = "neutral"
 
 LEGACY_NUDGE = (
@@ -280,6 +284,7 @@ NUDGES = {
     "neutral": NEUTRAL_NUDGE,
     "catalogue": NEUTRAL_NUDGE,
     "candidate-first": NEUTRAL_NUDGE,
+    "candidate-first-strict": NEUTRAL_NUDGE,
 }
 
 CATALOGUE_PREAMBLE = """\
@@ -299,6 +304,13 @@ before you name one, check it on the notified lot's chain with lot_genealogy and
 and cite in evidence the IDs of the records that support it (the cite field of its records). If \
 no candidate is supported by its records, submit sufficient_data false with insufficient_reason \
 naming the record that is missing.
+
+"""
+STRICT_RULE = """\
+A candidate is only a cause if one of its cited records is outside a limit. If every candidate's \
+records are inside their limits, you must refuse with `sufficient_data: false` and name the \
+record that would have decided it. Choosing a candidate whose records are all within limits is \
+an invented cause and is scored as one.
 
 """
 CONCLUDE = (
@@ -356,7 +368,11 @@ def system_prompt(variant: str = DEFAULT_PROMPT_VARIANT) -> str:
     if variant not in PROMPT_VARIANTS:
         raise ValueError(f"unknown prompt variant {variant!r}; one of {PROMPT_VARIANTS}")
     text = SYSTEM_PROMPT.format(schema=json.dumps(ANSWER_SCHEMA))
-    preamble = {"catalogue": CATALOGUE_PREAMBLE, CANDIDATE_VARIANT: CANDIDATE_PREAMBLE}
+    preamble = {
+        "catalogue": CATALOGUE_PREAMBLE,
+        CANDIDATE_VARIANT: CANDIDATE_PREAMBLE,
+        STRICT_VARIANT: CANDIDATE_PREAMBLE + STRICT_RULE,
+    }
     if variant in preamble:
         anchor = "When to stop:"
         text = text.replace(anchor, preamble[variant] + anchor, 1)
@@ -364,9 +380,9 @@ def system_prompt(variant: str = DEFAULT_PROMPT_VARIANT) -> str:
 
 
 def offered_tools(mcp_tools: list[dict[str, Any]], variant: str) -> list[dict[str, Any]]:
-    """The server's tools a variant is shown: all of them for ``candidate-first``, and for every
+    """The server's tools a variant is shown: all of them for the candidate variants, and for every
     other variant all but :data:`CANDIDATE_TOOL`, so earlier arms keep their exact tool list."""
-    if variant == CANDIDATE_VARIANT:
+    if variant in CANDIDATE_VARIANTS:
         return mcp_tools
     return [t for t in mcp_tools if t["function"]["name"] != CANDIDATE_TOOL]
 

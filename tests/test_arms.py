@@ -14,6 +14,7 @@ from shopfloor.arms import (
     candidate_report,
     candidate_use,
     falsifier_2c,
+    falsifier_2c2,
     names_a_record,
     outcome,
     pool,
@@ -208,6 +209,21 @@ def test_the_2c_falsifier_needs_top1_above_0_139_and_named_refusals() -> None:
     assert not v.passes and "refusals naming a record 0.900" in v.reasons[0]
     assert falsifier_2c(arm("cf", top1=11, refusals=0)).passes  # no refusal to name anything
     assert not falsifier_2c(arm("cf", top1=30, passes=2)).passes
+
+
+def test_the_2c2_rule_needs_top1_invention_and_named_refusals() -> None:
+    passes = arm("s", top1=33, invented_cause=1, refusals=20, refusals_naming_a_record=19)
+    assert passes.top1_rate == 33 / 72 and passes.no_cause == 18
+    assert falsifier_2c2(passes).passes  # 0.458, 1/18, 0.95
+    assert not falsifier_2c2(arm("s", top1=32, invented_cause=0)).passes  # 0.444 < 0.45
+    v = falsifier_2c2(arm("s", top1=35, invented_cause=2))
+    assert not v.passes and v.reasons == ("invented causes 2/18 are above 1/18",)
+    v = falsifier_2c2(arm("s", top1=35, refusals=10, refusals_naming_a_record=9))
+    assert not v.passes and "refusals naming a record 0.900" in v.reasons[0]
+    assert not falsifier_2c2(arm("s", top1=40, passes=2)).passes
+    # the committed candidate-first arm (35/72, 3/18, 9/10) fails it on two counts
+    v = falsifier_2c2(arm("cf", top1=35, invented_cause=3, refusals=10, refusals_naming_a_record=9))
+    assert len(v.reasons) == 2
 
 
 def test_candidate_hits_on_the_committed_sample(dataset: tuple[Path, Path]) -> None:

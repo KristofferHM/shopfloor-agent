@@ -25,6 +25,11 @@ best top-1 on this sample, "30B before"), and at least 95 % of its refusals name
 exists (an arm with no refusals at all does not fail this condition). :func:`candidate_hits` and
 :func:`candidate_use` report how often the right entity was in the candidate list, and how often a
 chosen candidate came without a citation of the records the tool gave for it.
+
+Phase 2C-2's pass rule (:func:`falsifier_2c2`, committed before the candidate-first-strict arm
+ran): all three passes valid, top-1 at least 0.45, invented causes on no-cause notifications at
+most 1/18, and at least 95 % of refusals naming a record that exists (as in 2C, an arm with no
+refusals does not fail this condition). The 16-step arm is exploratory and has no pass rule.
 """
 
 from __future__ import annotations
@@ -49,6 +54,8 @@ from shopfloor.query import PlantQuery
 TOP1_BAR = 0.115
 TOP1_BAR_2C = 0.139
 NAMING_BAR_2C = 0.95
+TOP1_BAR_2C2 = 0.45
+INVENTED_BAR_2C2 = (1, 18)
 CANDIDATE_TOOL = "candidate_causes"
 REFUSAL_ON_LABELLED_BAR = 0.20
 NO_ERP = {"requests": 0, "orders_written": 0}  # approval is not compared here
@@ -327,6 +334,23 @@ def falsifier_2c(arm: Pooled, repeats: int = 3) -> Verdict:
     return Verdict(arm.label, not failed, tuple(failed))
 
 
+def falsifier_2c2(arm: Pooled, repeats: int = 3) -> Verdict:
+    """Phase 2C-2's pass rule: top-1 >= 0.45, invented causes <= 1/18, refusals naming >= 0.95."""
+    failed = []
+    if arm.passes != repeats or arm.passes_total != repeats:
+        failed.append(f"{arm.passes} of {repeats} passes valid")
+    top1 = arm.top1_rate
+    if top1 is None or not top1 >= TOP1_BAR_2C2:
+        failed.append(f"top-1 {_pct(top1)} is below {TOP1_BAR_2C2}")
+    num, den = INVENTED_BAR_2C2
+    if arm.no_cause == 0 or arm.invented_cause * den > num * arm.no_cause:
+        failed.append(f"invented causes {arm.invented_cause}/{arm.no_cause} are above {num}/{den}")
+    naming = arm.rate(arm.refusals_naming_a_record, arm.refusals)
+    if naming is not None and not naming >= NAMING_BAR_2C:
+        failed.append(f"refusals naming a record {_pct(naming)} are below {NAMING_BAR_2C}")
+    return Verdict(arm.label, not failed, tuple(failed))
+
+
 @dataclass
 class CandidateHits:
     """What the tool alone returns on the sample, before any model sees it."""
@@ -483,6 +507,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--falsifier", action="append", default=[], help="labels judged by the 2C falsifier"
     )
     parser.add_argument(
+        "--falsifier-2c2", action="append", default=[], help="labels judged by the 2C-2 rule"
+    )
+    parser.add_argument(
         "--candidates", action="append", default=[], help="labels whose candidate use to report"
     )
     parser.add_argument(
@@ -517,6 +544,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         chosen = select(verdicts, by_label)
         print(f"- selected: {chosen or 'none'}")
+    for label in args.falsifier_2c2:
+        v = falsifier_2c2(by_label[label])
+        print()
+        print(
+            f"- 2C-2 pass rule, {v.label}: {'passes' if v.passes else 'fails'}"
+            + ("" if v.passes else ": " + "; ".join(v.reasons))
+        )
     for label in args.falsifier:
         v = falsifier_2c(by_label[label])
         print()

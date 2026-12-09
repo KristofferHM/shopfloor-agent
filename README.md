@@ -45,7 +45,7 @@ defect notification
  agent (deterministic tool-calling loop) ──► MCP server: plant tools (read)
       │                                         ├─ lot genealogy, test results, defect catalogue
       │                                         ├─ inventory across sites
-      │                                         ├─ candidate_causes (record anomalies; 2C arm only)
+      │                                         ├─ candidate_causes (record anomalies; 2C arms only)
       │                                         └─ erp.create_order (write, approval-gated)
       ▼
  NeMo Guardrails (output rails: every ID exists, every claim cites a record, order schema valid)
