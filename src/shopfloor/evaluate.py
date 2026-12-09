@@ -62,6 +62,7 @@ from mcp import Client
 
 from shopfloor.agent.loop import (
     BOUND_STOPS,
+    DEFAULT_BUDGET,
     DEFAULT_PROMPT_VARIANT,
     MAX_SECONDS,
     MAX_STEPS,
@@ -71,6 +72,7 @@ from shopfloor.agent.loop import (
     PROMPT_VARIANTS,
     SUBMIT_TOOL,
     WRITE_TOOL,
+    Budget,
     DraftOrder,
     check_draft,
     run_agent,
@@ -404,6 +406,7 @@ def run_pass(
     batch: Sequence[Mapping[str, Any]],
     provider_for: Callable[[str], Provider],
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Run the agent on every notification once, against a fresh ERP that holds no grants.
 
@@ -426,7 +429,12 @@ def run_pass(
                     for n in batch:
                         provider = provider_for(n["notification_id"])
                         result = await run_agent(
-                            n, provider, session, plant, prompt_variant=prompt_variant
+                            n,
+                            provider,
+                            session,
+                            plant,
+                            prompt_variant=prompt_variant,
+                            budget=budget,
                         )
                         out.append(result.to_dict())
                         if len(out) == ABORT_AFTER and all(
@@ -488,6 +496,7 @@ def evaluate(
     throttle: Callable[[], dict[str, Any]] | None = None,
     sample: str | Path | None = None,
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> dict[str, Any]:
     """Run ``repeats`` passes over a split, or over a fixed ``sample`` file of IDs from it."""
     data_dir = Path(data_dir)
@@ -524,12 +533,7 @@ def evaluate(
         "prompt_variant": prompt_variant,
         "system_prompt_sha256": _sha(system_prompt(prompt_variant).encode()),
         "nudge_sha256": _sha(NUDGES[prompt_variant].encode()),
-        "limits": {
-            "max_steps": MAX_STEPS,
-            "max_tool_calls": MAX_TOOL_CALLS,
-            "max_tokens_per_call": MAX_TOKENS_PER_CALL,
-            "max_seconds": MAX_SECONDS,
-        },
+        "limits": budget.to_dict(),
         "temperature": 0,
         "terminal_tool": SUBMIT_TOOL,
         "response_format": "repair_only",
@@ -541,7 +545,7 @@ def evaluate(
         for i in range(repeats):
             t0 = time.monotonic()
             try:
-                runs, erp = run_pass(plant_path, batch, provider_for, prompt_variant)
+                runs, erp = run_pass(plant_path, batch, provider_for, prompt_variant, budget)
             except RunAborted as e:
                 runs, erp, aborted = e.runs, None, str(e)
             valid, reason = (False, aborted) if aborted else pass_validity(runs)
@@ -622,6 +626,8 @@ def report_markdown(result: Mapping[str, Any]) -> str:
         f"- created: {result['created_at']}",
         f"- notifications: {cfg['notifications']}, repeats: {cfg['repeats']}",
         f"- prompt variant: {cfg.get('prompt_variant', 'legacy (before variants)')}",
+        "- budget: {max_steps} steps, {max_tool_calls} tool calls, {max_tokens_per_call} tokens "
+        "per call, {max_seconds} s".format(**cfg["limits"]),
         f"- valid passes: {result['valid_passes']} of {n}",
         f"- dataset digest: `{cfg['dataset_digest']}`",
         f"- config sha256: `{result['config_sha256']}`",
@@ -729,6 +735,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_PROMPT_VARIANT,
         help="legacy reproduces the P2B-A2 prompt",
     )
+    parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    parser.add_argument("--max-tool-calls", type=int, default=MAX_TOOL_CALLS)
+    parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing result in --out"
     )
@@ -746,6 +755,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--repeats must be at least 1")
     if args.sample is not None and args.limit is not None:
         parser.error("--sample and --limit cannot be combined")
+    try:
+        budget = Budget(
+            max_steps=args.max_steps,
+            max_tool_calls=args.max_tool_calls,
+            max_tokens_per_call=MAX_TOKENS_PER_CALL,
+            max_seconds=args.max_seconds,
+        )
+    except ValueError as e:
+        parser.error(str(e))
     if args.provider == "scripted":
         if args.script is None:
             parser.error("--provider scripted needs --script")
@@ -787,6 +805,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         throttle=throttle,
         sample=args.sample,
         prompt_variant=args.prompt_variant,
+        budget=budget,
     )
     try:
         result_path, report_path = write_results(result, args.out)

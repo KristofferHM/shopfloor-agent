@@ -21,6 +21,7 @@ from shopfloor.agent.loop import (
     ANSWER_SCHEMA,
     CATALOGUE_PREAMBLE,
     CONCLUDE,
+    DEFAULT_BUDGET,
     LEGACY_NUDGE,
     MAX_SECONDS,
     MAX_STEPS,
@@ -31,6 +32,7 @@ from shopfloor.agent.loop import (
     PROMPT_VARIANTS,
     SUBMIT_TOOL,
     Answer,
+    Budget,
     RunResult,
     StopReason,
     parse_answer,
@@ -134,6 +136,7 @@ class Harness:
         nid: str = "QN-00141",
         clock: Callable[[], float] | None = None,
         prompt_variant: str | None = None,
+        budget: Budget | None = None,
     ) -> tuple[RunResult, ScriptedProvider]:
         provider = ScriptedProvider(script)
         n = self.notification(nid)
@@ -144,6 +147,8 @@ class Harness:
                 kwargs: dict[str, Any] = {} if clock is None else {"clock": clock}
                 if prompt_variant is not None:
                     kwargs["prompt_variant"] = prompt_variant
+                if budget is not None:
+                    kwargs["budget"] = budget
                 try:
                     return await run_agent(n, provider, session, self.plant, **kwargs)
                 finally:
@@ -630,3 +635,52 @@ def test_the_default_variant_is_neutral(h: Harness) -> None:
 def test_an_unknown_variant_is_refused() -> None:
     with pytest.raises(ValueError, match="unknown prompt variant"):
         system_prompt("bold")
+
+
+# -- the budget -----------------------------------------------------------------------------------
+
+
+def test_the_default_budget_is_the_documented_8_12_2048_120() -> None:
+    assert Budget() == DEFAULT_BUDGET
+    assert DEFAULT_BUDGET.to_dict() == {
+        "max_steps": 8,
+        "max_tool_calls": 12,
+        "max_tokens_per_call": 2048,
+        "max_seconds": 120.0,
+    }
+    assert (MAX_STEPS, MAX_TOOL_CALLS, MAX_TOKENS_PER_CALL, MAX_SECONDS) == (8, 12, 2048, 120.0)
+
+
+def test_a_raised_step_budget_is_enforced_and_moves_the_nudge(h: Harness) -> None:
+    budget = Budget(max_steps=16, max_tool_calls=24, max_seconds=240.0)
+    result, provider = h.run(
+        [{"tool_calls": [c]} for c in distinct_calls(16)], prompt_variant="legacy", budget=budget
+    )
+    assert result.stop_reason is StopReason.MAX_STEPS
+    assert len(provider.calls) == 16 and len(h.mcp_calls) == 16
+    assert result.trace.nudged_before_step == 15
+    nudge = {"role": "system", "content": NUDGES["legacy"]}
+    assert provider.calls[14]["messages"][-1] == nudge
+    assert all(nudge not in c["messages"] for c in provider.calls[:14])
+
+
+def test_a_raised_tool_budget_is_enforced(h: Harness) -> None:
+    budget = Budget(max_steps=16, max_tool_calls=5)
+    script = [{"tool_calls": distinct_calls(4)}, {"tool_calls": distinct_calls(8)[4:]}]
+    result, _ = h.run(script, budget=budget)
+    assert result.stop_reason is StopReason.MAX_TOOL_CALLS
+    assert len(h.mcp_calls) == 5
+
+
+def test_the_budget_passes_max_tokens_to_the_provider(h: Harness) -> None:
+    _, provider = h.run([submit(DIAGNOSIS)], budget=Budget(max_tokens_per_call=512))
+    assert provider.calls[0]["max_tokens"] == 512
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"max_steps": 2}, {"max_tool_calls": 0}, {"max_seconds": 0}, {"max_tokens_per_call": 0}],
+)
+def test_a_budget_too_small_to_run_is_refused(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="budget too small"):
+        Budget(**bad)

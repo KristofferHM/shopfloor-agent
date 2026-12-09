@@ -540,3 +540,51 @@ def test_sample_and_limit_cannot_be_combined(dataset: tuple[Path, Path], tmp_pat
     sample.write_text("QN-00001\n", encoding="utf-8")
     with pytest.raises(SystemExit):
         cli(dataset, tmp_path, {}, "--sample", str(sample), "--limit", "1")
+
+
+# -- the budget flags -----------------------------------------------------------------------------
+
+
+def test_cli_budget_defaults_are_the_documented_8_12_120(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    assert cli(dataset, tmp_path, {"QN-00001": FIXTURE["QN-00001"]}, "--limit", "1") == 0
+    result, report = saved(tmp_path)
+    assert result["config"]["limits"] == {
+        "max_steps": 8,
+        "max_tool_calls": 12,
+        "max_tokens_per_call": 2048,
+        "max_seconds": 120.0,
+    }
+    assert "budget: 8 steps, 12 tool calls, 2048 tokens per call, 120.0 s" in report
+
+
+def test_cli_budget_flags_reach_the_config_and_the_runs(
+    dataset: tuple[Path, Path], tmp_path: Path
+) -> None:
+    calls = [
+        {"name": "lot_genealogy", "arguments": {"lot_id": "GP-2616-002", "depth": k}}
+        for k in range(1, 6)
+    ] + [
+        {"name": "lot_genealogy", "arguments": {"lot_id": "SH-2615-002", "depth": k}}
+        for k in range(1, 6)
+    ]
+    book = {"QN-00001": [{"tool_calls": [c]} for c in calls]}
+    flags = ("--limit", "1", "--max-steps", "10", "--max-tool-calls", "24", "--max-seconds", "240")
+    assert cli(dataset, tmp_path, book, *flags) == 0
+    result, report = saved(tmp_path)
+    assert result["config"]["limits"] == {
+        "max_steps": 10,
+        "max_tool_calls": 24,
+        "max_tokens_per_call": 2048,
+        "max_seconds": 240.0,
+    }
+    run = result["passes"][0]["runs"][0]
+    assert run["stop_reason"] == "max_steps" and len(run["trace"]["steps"]) == 10
+    assert run["trace"]["nudged_before_step"] == 9
+    assert "budget: 10 steps, 24 tool calls" in report
+
+
+def test_cli_refuses_a_budget_too_small(dataset: tuple[Path, Path], tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        cli(dataset, tmp_path, {}, "--limit", "1", "--max-steps", "2")

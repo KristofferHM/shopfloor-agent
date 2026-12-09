@@ -63,6 +63,34 @@ MAX_TOOL_CALLS = 12
 MAX_TOKENS_PER_CALL = 2048
 MAX_SECONDS = 120.0
 
+
+@dataclass(frozen=True)
+class Budget:
+    """The bounds of one run. The defaults are the documented 8 steps / 12 tool calls /
+    2048 tokens per call / 120 s; an experiment may raise them from the command line."""
+
+    max_steps: int = MAX_STEPS
+    max_tool_calls: int = MAX_TOOL_CALLS
+    max_tokens_per_call: int = MAX_TOKENS_PER_CALL
+    max_seconds: float = MAX_SECONDS
+
+    def __post_init__(self) -> None:
+        if self.max_steps < 3 or self.max_tool_calls < 1 or self.max_tokens_per_call < 1:
+            raise ValueError(f"budget too small: {self}")
+        if self.max_seconds <= 0:
+            raise ValueError(f"budget too small: {self}")
+
+    def to_dict(self) -> dict[str, int | float]:
+        return {
+            "max_steps": self.max_steps,
+            "max_tool_calls": self.max_tool_calls,
+            "max_tokens_per_call": self.max_tokens_per_call,
+            "max_seconds": self.max_seconds,
+        }
+
+
+DEFAULT_BUDGET = Budget()
+
 WRITE_TOOL = "erp.create_order"
 
 
@@ -464,6 +492,7 @@ async def run_agent(
     *,
     clock: Callable[[], float] = time.monotonic,
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
+    budget: Budget = DEFAULT_BUDGET,
 ) -> RunResult:
     """Triage one notification. Never raises for anything the model or a tool does."""
     prompt, nudge = system_prompt(prompt_variant), NUDGES[prompt_variant]
@@ -502,16 +531,16 @@ async def run_agent(
     repair_schema: dict[str, Any] | None = None
     executed = 0
     duplicates_in_a_row = 0
-    for step in range(1, MAX_STEPS + 1):
-        if step == MAX_STEPS - 1:
+    for step in range(1, budget.max_steps + 1):
+        if step == budget.max_steps - 1:
             messages.append({"role": "system", "content": nudge})
             trace.nudged_before_step = step
-        if run.elapsed() >= MAX_SECONDS:
+        if run.elapsed() >= budget.max_seconds:
             return stop(StopReason.MAX_SECONDS)
         t0 = clock()
         try:
             reply: ModelReply = await provider.complete(
-                messages, tools, repair_schema, max_tokens=MAX_TOKENS_PER_CALL
+                messages, tools, repair_schema, max_tokens=budget.max_tokens_per_call
             )
         except ProviderError as e:
             trace.error = f"{type(e).__name__}: {e}"
@@ -536,9 +565,12 @@ async def run_agent(
                 "content": reply.content,
             }
         )
-        if run.elapsed() >= MAX_SECONDS:
+        if run.elapsed() >= budget.max_seconds:
             return stop(StopReason.MAX_SECONDS)
-        if reply.finish_reason == "length" or reply.usage.completion_tokens > MAX_TOKENS_PER_CALL:
+        if (
+            reply.finish_reason == "length"
+            or reply.usage.completion_tokens > budget.max_tokens_per_call
+        ):
             return stop(StopReason.MAX_TOKENS)
 
         if reply.tool_calls:
@@ -627,9 +659,9 @@ async def run_agent(
                     )
                     continue
                 duplicates_in_a_row = 0
-                if executed >= MAX_TOOL_CALLS:
+                if executed >= budget.max_tool_calls:
                     return stop(StopReason.MAX_TOOL_CALLS)
-                if run.elapsed() >= MAX_SECONDS:
+                if run.elapsed() >= budget.max_seconds:
                     return stop(StopReason.MAX_SECONDS)
                 executed += 1
                 record = await run.execute(step, call, known)
