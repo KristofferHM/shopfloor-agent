@@ -284,7 +284,7 @@ def transitions(
 
 def transition_table(t: Transitions) -> str:
     lines = [
-        f"| {t.before} \\ {t.after} | " + " | ".join(OUTCOMES) + " | total |",
+        f"| rows {t.before}, columns {t.after} | " + " | ".join(OUTCOMES) + " | total |",
         "|---|" + "---|" * (len(OUTCOMES) + 1),
     ]
     for b in OUTCOMES:
