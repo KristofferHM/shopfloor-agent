@@ -39,6 +39,10 @@ prices before renting and record the actual cost in the phase report.
 - **Exit:** baseline evaluation run on the full notification set (see `docs/EVALUATION.md`); numbers
   committed, whatever they are.
 
+**Met, 9 December 2026.** Eight configurations are committed in `docs/PHASE-2-REPORT.md`, none of
+which diagnoses above 0.139 top-1. The roadmap asked for a committed baseline, not for accuracy; see
+`docs/ROADMAP-REVIEW.md` for what the measurements changed.
+
 ## Phase 3 — Guardrails and decision records
 
 - NeMo Guardrails configuration: input rails (off-topic, prompt injection inside notification text,
@@ -50,6 +54,17 @@ prices before renting and record the actual cost in the phase report.
 - **Exit:** evaluation with and without rails on the same set, including an adversarial subset
   (injection, fake IDs); the difference is reported both ways (what rails caught, what they blocked
   wrongly).
+
+## Phase 2C — Candidate-first framing
+
+- One read tool, `candidate_causes(notification)`: the lots and machines whose records show an anomaly in the
+  notification's window (out-of-spec certificate values, equipment maintenance entries, test results near the
+  limit). It is a hint, not an answer.
+- The task becomes choosing among a handful and justifying each choice with a cited record. Evidence rules do
+  not relax because the task got easier.
+- **Exit:** top-1 above 0.139 on `eval/samples/dev-arms-30.txt`, three repeats, with refusals naming a record
+  held at 0.95 or better. If it does not clear that bar, the framing is not the lever and Phase 4 is the only
+  remaining path — recorded in `docs/ROADMAP-REVIEW.md`.
 
 ## Phase 4 — Domain adaptation (LoRA)
 
