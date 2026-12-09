@@ -545,3 +545,182 @@ leaves 31/72 unanswered at 8 steps, names a maintenance-only candidate as the ca
 runs, and misses the 0.95 refusal bar by one refusal, so a tuned model has to beat 0.486 on this arm
 while keeping no-cause runs at v2's 0/18 invented and refusals naming a record at 0.95, with IDs
 written exactly as the plant writes them.
+
+## Phase 2C-2: candidate-first with a strict support rule
+
+The question: 2C bought top-1 0.486 but invented causes on no-cause notifications (3/18, against
+v2's 0/18) and let correct refusals fall to 10/18. Does a rule about what counts as support take
+the honesty back without giving the accuracy away?
+
+### The change (`324cc3f`)
+
+A new variant, `candidate-first-strict`: `candidate-first` plus this paragraph, inserted directly
+after the candidate preamble, and nothing else:
+
+> A candidate is only a cause if one of its cited records is outside a limit. If every candidate's
+> records are inside their limits, you must refuse with `sufficient_data: false` and name the
+> record that would have decided it. Choosing a candidate whose records are all within limits is an
+> invented cause and is scored as one.
+
+- It mentions no rank, count or ordering, and a test checks that.
+- The tool, sample, scoring and every earlier prompt are unchanged. `candidate-first`'s prompt is
+  now pinned by test to the hash its committed run recorded, like the earlier variants.
+
+**Pre-registered in the commit message of `324cc3f`, before either arm ran**
+(`shopfloor.arms.falsifier_2c2`). The strict arm passes only if:
+
+1. all three passes are valid;
+2. top-1 is **≥ 0.45**;
+3. invented causes on no-cause notifications are **≤ 1/18**;
+4. refusals naming a record are **≥ 0.95**.
+
+The 16-step arm is exploratory: its numbers are reported, and it is declared neither a success nor
+a failure.
+
+### The arms (`ef5c8f7`)
+
+Both arms used `nvidia/nemotron-3.5-lightning-30b-a3b`, 3 repeats and the unchanged sample.
+
+| Arm | Budget | Output | Passes | Provider errors | Retries |
+|---|---|---|---|---|---|
+| strict | 8 steps, 12 tool calls, 120 s | `out/eval/arms/candidate-first-strict/` | 3 of 3 valid | 0 | 0 |
+| strict-steps16 | 16 steps, 24 tool calls, 240 s | `out/eval/arms/candidate-first-strict-steps16/` | 3 of 3 valid | 0 | 0 |
+
+Produced by
+`python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run "30B before=out/eval/dev-lightning" --run "30B after (v2)=out/eval/dev-lightning-v2" --run "catalogue=out/eval/arms/catalogue" --run "candidate-first=out/eval/arms/candidate-first" --run "strict=out/eval/arms/candidate-first-strict" --run "strict-steps16=out/eval/arms/candidate-first-strict-steps16" --falsifier-2c2 strict --falsifier strict --falsifier strict-steps16 --candidates candidate-first --candidates strict --candidates strict-steps16 --transition "candidate-first=strict" --transition "strict=strict-steps16" --transition "candidate-first=strict-steps16"`:
+
+| | 30B before | 30B after (v2) | catalogue | candidate-first | strict | strict-steps16 |
+|---|---|---|---|---|---|---|
+| Valid passes used | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Runs | 90 | 90 | 90 | 90 | 90 | 90 |
+| Stop reasons | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 | final_answer 38, max_steps 49, max_tokens 3 | final_answer 54, malformed_output 3, max_seconds 1, max_steps 23, max_tokens 9 | final_answer 68, malformed_output 11, max_seconds 1, max_steps 2, max_tokens 8 | final_answer 74, malformed_output 4, max_tokens 12 |
+| Within budget | 34/90 (0.378) | 46/90 (0.511) | 38/90 (0.422) | 57/90 (0.633) | 79/90 (0.878) | 78/90 (0.867) |
+| Reached the nudge | n/a | 87/90 (0.967) | 89/90 (0.989) | 82/90 (0.911) | 26/90 (0.289) | 0/90 (0.000) |
+| Labelled: top-1 | 10/72 (0.139) | 0/72 (0.000) | 6/72 (0.083) | 35/72 (0.486) | **48/72 (0.667)** | 55/72 (0.764) |
+| Labelled: top-3 | 11/72 (0.153) | 0/72 (0.000) | 6/72 (0.083) | 38/72 (0.528) | 51/72 (0.708) | 56/72 (0.778) |
+| Labelled: refused | 1/72 (0.014) | 25/72 (0.347) | 14/72 (0.194) | 0/72 (0.000) | 0/72 (0.000) | 0/72 (0.000) |
+| No cause: refused correctly | 4/18 (0.222) | 16/18 (0.889) | 11/18 (0.611) | 10/18 (0.556) | 17/18 (0.944) | 18/18 (1.000) |
+| No cause: invented a cause | 1/18 (0.056) | 0/18 (0.000) | 2/18 (0.111) | 3/18 (0.167) | **0/18 (0.000)** | 0/18 (0.000) |
+| No cause: no answer | 13/18 (0.722) | 2/18 (0.111) | 5/18 (0.278) | 5/18 (0.278) | 1/18 (0.056) | 0/18 (0.000) |
+| Refusals naming a record | 2/5 (0.400) | 39/41 (0.951) | 23/25 (0.920) | 9/10 (0.900) | **17/17 (1.000)** | 16/18 (0.889) |
+| Tokens per notification (mean) | 59,385 | 60,662 | 58,036 | 60,699 | 45,004 | 48,756 |
+| Seconds per notification (median) | 26.0 | 23.3 | 26.3 | 45.6 | 40.6 | 41.2 |
+| Seconds per notification (mean) | 27 | 291 | 28 | 49 | 45 | 44 |
+
+**Candidate use** (same command):
+
+| | candidate-first | strict | strict-steps16 |
+|---|---|---|---|
+| Runs that called `candidate_causes` | 90/90 | 90/90 | 90/90 |
+| Labelled runs whose list held the labelled entity | 72/72 | 72/72 | 72/72 |
+| Labelled runs that chose a candidate as top-1 | 41/72 | 51/72 | 56/72 |
+| ... chosen without citing a record the tool gave for it | 0/41 | 0/51 | 0/56 |
+| No-cause runs that named a candidate as the cause | 3 | 0 | 0 |
+| Wrong top-1 | 6 | 3 | 1 |
+| Labelled no-answers | 31 | 21 | 16 |
+| ... by stop reason | max_steps 20, max_tokens 8, malformed 2, max_seconds 1 | malformed 11, max_tokens 8, max_steps 1, max_seconds 1 | max_tokens 12, malformed 4 |
+| Provider requests | 667 | 505 | 540 |
+| Tokens, prompt + completion | 5,151,643 + 311,294 | 3,734,595 + 315,735 | 4,055,051 + 333,022 |
+| Tool seconds per call, median (max) | 0.015 (0.187) | 0.015 (0.187) | 0.015 (0.125) |
+
+- **Wrong answers.** Every wrong top-1 in the strict arms names a material lot rather than the
+  rank-1 candidate: QN-00158 (F04), QN-00102 and QN-00099 (F03) in strict, and QN-00101 (F03) in
+  strict-steps16.
+- **Malformed output.** Every malformed reply in all three candidate arms is the same schema
+  rejection: an answer with `sufficient_data` true that also carries an `insufficient_reason`. There
+  are 6 such replies in candidate-first, 22 in strict and 8 in strict-steps16. The strict wording
+  appears to invite that mix; the schema rejects it, as it should.
+
+### Pass rule: strict
+
+**Passes.** `falsifier_2c2`: top-1 48/72 = 0.667 (≥ 0.45), invented causes 0/18 (≤ 1/18),
+refusals naming a record 17/17 = 1.000 (≥ 0.95), with 3 of 3 passes valid. The same arm also
+clears the original 2C falsifier (top-1 above 0.139, refusals naming a record at 0.95 or better).
+
+**The accuracy survived the honesty rule, and rose.**
+- Top-1 went from 0.486 to 0.667.
+- Invented causes went from 3/18 to 0/18, and correct refusals from 10/18 to 17/18. Both are now
+  at or better than v2's 0/18 and 16/18.
+- The rule also made the model finish sooner: fewer runs reached the nudge (82 → 26), and mean
+  tokens per notification fell from 60.7k to 45.0k.
+
+### Exploratory: strict-steps16
+
+Not a success or a failure, by pre-registration.
+- **Top-1:** 55/72 = 0.764, with no invented causes and 18/18 correct refusals.
+- **Refusals naming a record:** 16/18 = 0.889. Both misses are correct refusals in pass 3
+  (QN-00001, QN-00004) whose reasons carry no ID. QN-00001's reads: "No out-of-limit records found
+  on the notified lot's chain; all candidate maintenance entries are within specifications." That
+  fails
+  the original 2C falsifier's naming condition. The step budget is not what limits this arm: none
+  of its runs stopped on max_steps, and its 16 labelled no-answers are max_tokens 12 and malformed
+  output 4.
+
+**What candidate-first's 31 labelled no-answers became**, paired by pass and notification:
+
+| candidate-first no-answer → | right | wrong | still no answer |
+|---|---|---|---|
+| strict (8 steps) | 20 | 3 | 8 |
+| strict-steps16 | 20 | 0 | 11 (max_tokens 10, malformed 1) |
+
+- By fault, the 31 → strict-steps16 transitions break down as follows:
+  - F01: 6 right, 4 still no answer (max_tokens 3, malformed 1);
+  - F03: 3 right, 3 still no answer (max_tokens);
+  - F04: 6 right, 4 still no answer (max_tokens);
+  - F06: 5 right.
+- The pairing churns in both directions. 9 runs that candidate-first got right end without an answer
+  in strict, and 5 do in strict-steps16. The totals are net figures, not a one-way conversion.
+
+**Per notification**, passes 1–3 for each arm (Y right, W wrong top-1, - no answer):
+
+| Notification | Fault | candidate-first | strict | strict-steps16 |
+|---|---|---|---|---|
+| QN-00016 | F01 | --- | YYY | YYY |
+| QN-00017 | F01 | -YY | -Y- | -YY |
+| QN-00018 | F01 | -YW | YYY | YYY |
+| QN-00019 | F01 | Y-- | YYY | -Y- |
+| QN-00020 | F01 | YY- | YYY | YY- |
+| QN-00021 | F01 | W-- | -Y- | Y-Y |
+| QN-00097 | F03 | Y-Y | Y-Y | YYY |
+| QN-00099 | F03 | YW- | -YW | YY- |
+| QN-00101 | F03 | W-W | -Y- | WYY |
+| QN-00102 | F03 | W-- | -WY | Y-- |
+| QN-00103 | F03 | -YY | YYY | Y-Y |
+| QN-00104 | F03 | YYY | YYY | YYY |
+| QN-00157 | F04 | --Y | YYY | YY- |
+| QN-00158 | F04 | --- | W-- | Y-Y |
+| QN-00159 | F04 | YY- | Y-- | -YY |
+| QN-00160 | F04 | YYY | YYY | YYY |
+| QN-00161 | F04 | -Y- | YY- | -YY |
+| QN-00162 | F04 | --Y | YY- | --Y |
+| QN-00240 | F06 | Y-Y | YYY | YYY |
+| QN-00241 | F06 | YYY | YYY | YY- |
+| QN-00243 | F06 | --Y | YY- | YYY |
+| QN-00244 | F06 | YY- | YY- | YYY |
+| QN-00245 | F06 | YY- | -YY | YYY |
+| QN-00246 | F06 | YYY | --- | YYY |
+
+Only QN-00104 and QN-00160 are right in all nine runs. Most notifications flip between right and
+no answer from pass to pass, so a single pass of any arm is a noisy estimate.
+
+### Reading
+
+- **The rule removed eagerness without cutting accuracy.** Telling the model that a within-limit
+  record does not support a cause stopped it naming maintenance-only machines on no-cause
+  notifications. It also made it commit sooner on labelled ones, where the deciding record is out
+  of limit.
+- **The remaining losses are output, not search.** In the 16-step arm, no run stops on steps. What
+  is left is the per-call token cap and the sufficient-true-with-reason schema error.
+- **The 2C caveats still hold.**
+  - On this sample, the tool's rank 1 is the labelled entity every time.
+  - The tool also gives access to certificate and maintenance records that no earlier tool
+    returned.
+  - The arm shows the model can verify and cite an out-of-limit record that the tool has put in
+    front of it. It does not show the model can find one the tool does not surface, such as a
+    process-parameter excursion, which the tool does not cover (`docs/DATA-MODEL.md`).
+
+**The sentence to carry away:** with a strict support rule, candidate-first is a real and repeatable
+gain on this sample: 0.667 top-1, 0/18 invented, every refusal naming a record, and every right
+answer citing its out-of-limit record. But it is the capability to verify a record the tool has
+already surfaced, not to find one, because on these dev faults the tool's rank 1 is always the
+answer.

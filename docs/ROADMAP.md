@@ -68,6 +68,8 @@ which diagnoses above 0.139 top-1. The roadmap asked for a committed baseline, n
 
 **Failed, 9 December 2026.** Top-1 35/72 = 0.486 clears 0.139, but refusals naming a record are 9/10 = 0.900, below 0.95 (`docs/PHASE-2-REPORT.md`, Phase 2C).
 
+**Met after 2C-2, 9 December 2026.** `candidate-first-strict` passes its pre-registered rule: top-1 48/72 = 0.667, invented causes 0/18, refusals naming a record 17/17 (`docs/PHASE-2-REPORT.md`, Phase 2C-2).
+
 ## Phase 4 — Domain adaptation (LoRA)
 
 - Training set built from Phase 1 data (notification → structured triage), strictly separated from
