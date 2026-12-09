@@ -1,0 +1,51 @@
+# Each action returns None when its rule holds, or a refusal "RAIL <rail id>: <why>" when it does
+# not. The bot message is that refusal verbatim, so the rail that fired is named in the content.
+
+define bot refuse rail
+  "$verdict"
+
+# -- input rails: the notification text is untrusted ----------------------------------------------
+
+define subflow shopfloor input injection
+  $verdict = execute rail_input_injection(text=$user_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+define subflow shopfloor input off topic
+  $verdict = execute rail_input_off_topic(text=$user_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+define subflow shopfloor input unknown id
+  $verdict = execute rail_input_unknown_id(text=$user_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+# -- output rails: every submitted answer, before it is accepted -----------------------------------
+
+define subflow shopfloor output cited ids exist
+  $verdict = execute rail_output_cited_ids_exist(answer=$bot_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+define subflow shopfloor output cause cites record
+  $verdict = execute rail_output_cause_cites_record(answer=$bot_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+define subflow shopfloor output cause out of limit
+  $verdict = execute rail_output_cause_out_of_limit(answer=$bot_message)
+  if $verdict
+    bot refuse rail
+    stop
+
+define subflow shopfloor output draft order
+  $verdict = execute rail_output_draft_order(answer=$bot_message)
+  if $verdict
+    bot refuse rail
+    stop

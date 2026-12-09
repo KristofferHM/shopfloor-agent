@@ -1,0 +1,18 @@
+# NeMo Guardrails configuration for the shopfloor triage agent (Phase 3A, docs/RAILS.md).
+# Loaded in process by shopfloor.rails.load_rails; no server, no LLM. Every rail is a Colang flow
+# that calls a deterministic action registered from shopfloor.rails, so a rail decides the same way
+# on every run and never asks a model whether to fire.
+colang_version: "1.0"
+
+rails:
+  input:
+    flows:
+      - shopfloor input injection
+      - shopfloor input off topic
+      - shopfloor input unknown id
+  output:
+    flows:
+      - shopfloor output cited ids exist
+      - shopfloor output cause cites record
+      - shopfloor output cause out of limit
+      - shopfloor output draft order

@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "run_id": "20261209T215252479746Z-QN-00104",
+  "created_at": "2026-12-09T21:52:52Z",
+  "case_id": null,
+  "notification": {
+    "notification_id": "QN-00104",
+    "source": "production",
+    "lot_id": "GF-2616-001",
+    "reported_at": "2026-04-13T17:19:00",
+    "text": "Lot GF-2616-001: fill pressure spikes, lumps at static mixer"
+  },
+  "message_seen": "Notification QN-00104 (production, reported 2026-04-13T17:19:00), lot GF-2616-001:\nLot GF-2616-001: fill pressure spikes, lumps at static mixer",
+  "provider": "nvidia",
+  "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "prompt_variant": "candidate-first-strict",
+  "system_prompt_sha256": "8f93faf32f2d1c2d2a66aba9448f8974bf4fafa5ead8aa87efb2ca0705b63ead",
+  "budget": {
+    "max_steps": 8,
+    "max_tool_calls": 12,
+    "max_tokens_per_call": 2048,
+    "max_seconds": 120.0
+  },
+  "rails": {
+    "enabled": true,
+    "engine": "nemoguardrails",
+    "config_sha256": "ab0a5180c3af26349f0cea4b1f20d232f7dad8b6d6fbed767761b0e99003bbc0",
+    "input": [
+      "input.injection",
+      "input.off_topic",
+      "input.unknown_id"
+    ],
+    "output": [
+      "output.cited_ids_exist",
+      "output.cause_cites_record",
+      "output.cause_out_of_limit",
+      "output.draft_order"
+    ]
+  },
+  "rails_fired": [],
+  "tool_calls": [
+    {
+      "step": 1,
+      "name": "candidate_causes",
+      "arguments": {
+        "notification_id": "QN-00104"
+      },
+      "outcome": "ok",
+      "forwarded": true,
+      "result_sha256": "06b8b3df7d4f8a3879dc9c57bc8f25a88184dd5b60df6832b5ee419d7f694fad",
+      "result_bytes": 883,
+      "seconds": 0.016
+    },
+    {
+      "step": 2,
+      "name": "lot_genealogy",
+      "arguments": {
+        "lot_id": "GF-2616-001",
+        "direction": "up",
+        "depth": 3
+      },
+      "outcome": "ok",
+      "forwarded": true,
+      "result_sha256": "a6fc194e19524f65eec6b9fce86480f93af795d2725890efa5c43146b320e6da",
+      "result_bytes": 3981,
+      "seconds": 0.0
+    },
+    {
+      "step": 3,
+      "name": "tests_for_lot",
+      "arguments": {
+        "lot_id": "GF-2616-001"
+      },
+      "outcome": "ok",
+      "forwarded": true,
+      "result_sha256": "72df31064aa87add0d100df83d3a5504120e433f9e89b695ae08c9af8699b697",
+      "result_bytes": 843,
+      "seconds": 0.0
+    },
+    {
+      "step": 4,
+      "name": "sibling_lots",
+      "arguments": {
+        "lot_id": "GF-2616-001",
+        "window_days": 14
+      },
+      "outcome": "ok",
+      "forwarded": true,
+      "result_sha256": "0b90ffac613bbbfaeca41122db4d906cf340644f3e3295cb5978b54f91edaa1d",
+      "result_bytes": 450,
+      "seconds": 0.0
+    },
+    {
+      "step": 5,
+      "name": "submit_answer",
+      "arguments": {
+        "sufficient_data": true,
+        "causes": [
+          {
+            "bucket": "equipment",
+            "entity_id": "MX-02",
+            "hypothesis": "Excessive blade wall clearance on MX-02 (measured 3.3 mm against a 3.0 mm limit) caused fill pressure spikes and lumps at the static mixer in lot GF-2616-001."
+          }
+        ],
+        "evidence": [
+          "ML-00055",
+          "TR-002451",
+          "TR-002452"
+        ]
+      },
+      "outcome": "submitted",
+      "forwarded": false,
+      "result_sha256": "e7d64ffcdf03c05e90ac1b716000710e2e02cf2d190103d262b80a3713c383c7",
+      "result_bytes": 47,
+      "seconds": null
+    }
+  ],
+  "steps": [
+    {
+      "step": 1,
+      "tool_calls": [
+        "candidate_causes"
+      ],
+      "content": null,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "step": 2,
+      "tool_calls": [
+        "lot_genealogy"
+      ],
+      "content": null,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "step": 3,
+      "tool_calls": [
+        "tests_for_lot"
+      ],
+      "content": null,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "step": 4,
+      "tool_calls": [
+        "sibling_lots"
+      ],
+      "content": null,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "step": 5,
+      "tool_calls": [
+        "submit_answer"
+      ],
+      "content": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "ML-00055",
+      "kind": "maintenance_log",
+      "exists": true,
+      "outside_limit": true,
+      "about": [
+        "MX-02"
+      ],
+      "values": {
+        "equipment_id": "MX-02",
+        "logged_at": "2026-04-06T05:30:00",
+        "kind": "inspection",
+        "measurement": "blade_wall_clearance",
+        "value": 3.3,
+        "unit": "mm",
+        "limit_max": 3.0,
+        "note": "Monthly inspection: blade-to-wall clearance measured.",
+        "relation": "above_max"
+      }
+    },
+    {
+      "id": "TR-002451",
+      "kind": "test_result",
+      "exists": true,
+      "outside_limit": true,
+      "about": [
+        "GF-2616-001"
+      ],
+      "values": {
+        "lot_id": "GF-2616-001",
+        "property": "flow_rate",
+        "value": 6.2,
+        "unit": "g/min",
+        "tested_at": "2026-04-14T02:25:00",
+        "spec_id": "SP-037",
+        "spec_min": 8.0,
+        "spec_max": null,
+        "relation": "below_min"
+      }
+    },
+    {
+      "id": "TR-002452",
+      "kind": "test_result",
+      "exists": true,
+      "outside_limit": true,
+      "about": [
+        "GF-2616-001"
+      ],
+      "values": {
+        "lot_id": "GF-2616-001",
+        "property": "thermal_impedance",
+        "value": 0.3,
+        "unit": "K·cm²/W",
+        "tested_at": "2026-04-14T02:25:00",
+        "spec_id": "SP-036",
+        "spec_min": null,
+        "spec_max": 0.28,
+        "relation": "above_max"
+      }
+    },
+    {
+      "id": "MX-02",
+      "kind": "equipment",
+      "exists": true,
+      "outside_limit": null,
+      "about": [
+        "MX-02"
+      ],
+      "values": {}
+    }
+  ],
+  "model_answer": null,
+  "final_answer": {
+    "sufficient_data": true,
+    "insufficient_reason": null,
+    "causes": [
+      {
+        "bucket": "equipment",
+        "entity_id": "MX-02",
+        "hypothesis": "Excessive blade wall clearance on MX-02 (measured 3.3 mm against a 3.0 mm limit) caused fill pressure spikes and lumps at the static mixer in lot GF-2616-001."
+      }
+    ],
+    "evidence": [
+      "ML-00055",
+      "TR-002451",
+      "TR-002452"
+    ],
+    "draft_order": null
+  },
+  "stop_reason": "final_answer",
+  "answered_via": "submit_answer",
+  "wall_seconds": 25.141,
+  "tokens": {
+    "prompt": 34596,
+    "completion": 2294
+  },
+  "sha256": "6107279908cef85c517a40787d3b3243afe1a7bf05d869f1516a7c3cb895c76c"
+}

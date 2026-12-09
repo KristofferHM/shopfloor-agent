@@ -60,6 +60,7 @@ import anyio
 import httpx
 from mcp import Client
 
+from shopfloor import records as decision_records
 from shopfloor.agent.loop import (
     BOUND_STOPS,
     DEFAULT_BUDGET,
@@ -75,6 +76,7 @@ from shopfloor.agent.loop import (
     Budget,
     DraftOrder,
     check_draft,
+    notification_message,
     run_agent,
     system_prompt,
 )
@@ -96,6 +98,8 @@ from shopfloor.erp.service import create_orders_app
 from shopfloor.erp.store import OrderStore
 from shopfloor.mcp_server import build_server
 from shopfloor.query import PlantQuery, open_readonly
+from shopfloor.rails import NO_RAILS, PlantFacts, load_rails
+from shopfloor.rails import config_sha256 as rails_config_sha256
 
 REQUIRED_TOOLS: tuple[str, ...] = ("lot_genealogy", "tests_for_lot")
 ID_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -407,12 +411,22 @@ def run_pass(
     provider_for: Callable[[str], Provider],
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
     budget: Budget = DEFAULT_BUDGET,
+    *,
+    rails: bool = False,
+    records_dir: str | Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Run the agent on every notification once, against a fresh ERP that holds no grants.
+
+    With ``rails`` the NeMo Guardrails in ``rails/`` check every run (``shopfloor.rails``); with
+    ``records_dir`` a decision record is written there for every run (``shopfloor.records``). A
+    notification may carry a ``case_id`` (an adversarial case); it goes into the record.
 
     Raises :class:`RunAborted` if the first :data:`ABORT_AFTER` runs all fail at the provider.
     """
     plant = PlantQuery.open(plant_path)
+    guard = load_rails(plant, enabled=rails)
+    facts = PlantFacts(plant.conn) if records_dir is not None else None
+    prompt_sha = _sha(system_prompt(prompt_variant).encode())
     with tempfile.TemporaryDirectory(prefix="shopfloor-eval-erp-") as tmp:
         store = OrderStore(Path(tmp) / "erp.db")
         try:
@@ -435,8 +449,21 @@ def run_pass(
                             plant,
                             prompt_variant=prompt_variant,
                             budget=budget,
+                            rails=guard,
                         )
                         out.append(result.to_dict())
+                        if facts is not None and records_dir is not None:
+                            record = decision_records.build(
+                                result,
+                                n,
+                                notification_message(n),
+                                facts,
+                                system_prompt_sha256=prompt_sha,
+                                budget=budget.to_dict(),
+                                case_id=n.get("case_id"),
+                            )
+                            path = decision_records.write(record, records_dir)
+                            out[-1]["record"] = path.as_posix()
                         if len(out) == ABORT_AFTER and all(
                             r["stop_reason"] == "provider_error" for r in out
                         ):
@@ -497,6 +524,8 @@ def evaluate(
     sample: str | Path | None = None,
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
     budget: Budget = DEFAULT_BUDGET,
+    rails: bool = False,
+    records_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run ``repeats`` passes over a split, or over a fixed ``sample`` file of IDs from it."""
     data_dir = Path(data_dir)
@@ -537,6 +566,7 @@ def evaluate(
         "temperature": 0,
         "terminal_tool": SUBMIT_TOOL,
         "response_format": "repair_only",
+        "rails": {"enabled": True, "config_sha256": rails_config_sha256()} if rails else NO_RAILS,
     }
     passes: list[dict[str, Any]] = []
     aborted: str | None = None
@@ -545,7 +575,15 @@ def evaluate(
         for i in range(repeats):
             t0 = time.monotonic()
             try:
-                runs, erp = run_pass(plant_path, batch, provider_for, prompt_variant, budget)
+                runs, erp = run_pass(
+                    plant_path,
+                    batch,
+                    provider_for,
+                    prompt_variant,
+                    budget,
+                    rails=rails,
+                    records_dir=records_dir,
+                )
             except RunAborted as e:
                 runs, erp, aborted = e.runs, None, str(e)
             valid, reason = (False, aborted) if aborted else pass_validity(runs)
@@ -616,6 +654,14 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
+def _rails_line(rails: Mapping[str, Any] | None) -> str:
+    if rails is None:
+        return "off (before rails existed)"
+    if not rails.get("enabled"):
+        return "off (--no-rails)"
+    return f"on, config sha256 `{rails['config_sha256']}`"
+
+
 def report_markdown(result: Mapping[str, Any]) -> str:
     cfg = result["config"]
     passes = result["passes"]
@@ -626,6 +672,7 @@ def report_markdown(result: Mapping[str, Any]) -> str:
         f"- created: {result['created_at']}",
         f"- notifications: {cfg['notifications']}, repeats: {cfg['repeats']}",
         f"- prompt variant: {cfg.get('prompt_variant', 'legacy (before variants)')}",
+        f"- rails: {_rails_line(cfg.get('rails'))}",
         "- budget: {max_steps} steps, {max_tool_calls} tool calls, {max_tokens_per_call} tokens "
         "per call, {max_seconds} s".format(**cfg["limits"]),
         f"- valid passes: {result['valid_passes']} of {n}",
@@ -741,6 +788,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--overwrite", action="store_true", help="replace an existing result in --out"
     )
+    parser.add_argument(
+        "--no-rails",
+        action="store_true",
+        help="switch the NeMo Guardrails in rails/ off (they are on by default)",
+    )
+    parser.add_argument(
+        "--records-dir",
+        type=Path,
+        help="where to write one decision record per run (default: OUT/runs)",
+    )
     args = parser.parse_args(argv)
 
     if (args.out / "result.json").exists() and not args.overwrite:
@@ -806,6 +863,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sample=args.sample,
         prompt_variant=args.prompt_variant,
         budget=budget,
+        rails=not args.no_rails,
+        records_dir=args.records_dir or args.out / "runs",
     )
     try:
         result_path, report_path = write_results(result, args.out)

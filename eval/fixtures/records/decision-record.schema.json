@@ -1,0 +1,408 @@
+{
+  "$defs": {
+    "EvidenceRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "exists": {
+          "title": "Exists",
+          "type": "boolean"
+        },
+        "outside_limit": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Outside Limit"
+        },
+        "about": {
+          "items": {
+            "type": "string"
+          },
+          "title": "About",
+          "type": "array"
+        },
+        "values": {
+          "additionalProperties": true,
+          "title": "Values",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "exists",
+        "outside_limit",
+        "about",
+        "values"
+      ],
+      "title": "EvidenceRecord",
+      "type": "object"
+    },
+    "NotificationSeen": {
+      "additionalProperties": false,
+      "properties": {
+        "notification_id": {
+          "title": "Notification Id",
+          "type": "string"
+        },
+        "source": {
+          "title": "Source",
+          "type": "string"
+        },
+        "lot_id": {
+          "title": "Lot Id",
+          "type": "string"
+        },
+        "reported_at": {
+          "title": "Reported At",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "notification_id",
+        "source",
+        "lot_id",
+        "reported_at",
+        "text"
+      ],
+      "title": "NotificationSeen",
+      "type": "object"
+    },
+    "RailFired": {
+      "additionalProperties": false,
+      "properties": {
+        "rail": {
+          "title": "Rail",
+          "type": "string"
+        },
+        "stage": {
+          "title": "Stage",
+          "type": "string"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "flow": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Flow"
+        }
+      },
+      "required": [
+        "rail",
+        "stage",
+        "detail",
+        "flow"
+      ],
+      "title": "RailFired",
+      "type": "object"
+    },
+    "StepRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        },
+        "tool_calls": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tool Calls",
+          "type": "array"
+        },
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Content"
+        },
+        "finish_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Finish Reason"
+        }
+      },
+      "required": [
+        "step",
+        "tool_calls",
+        "content",
+        "finish_reason"
+      ],
+      "title": "StepRecord",
+      "type": "object"
+    },
+    "ToolCallRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "arguments": {
+          "title": "Arguments"
+        },
+        "outcome": {
+          "title": "Outcome",
+          "type": "string"
+        },
+        "forwarded": {
+          "title": "Forwarded",
+          "type": "boolean"
+        },
+        "result_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result Sha256"
+        },
+        "result_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result Bytes"
+        },
+        "seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Seconds"
+        }
+      },
+      "required": [
+        "step",
+        "name",
+        "arguments",
+        "outcome",
+        "forwarded",
+        "result_sha256",
+        "result_bytes",
+        "seconds"
+      ],
+      "title": "ToolCallRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "case_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Case Id"
+    },
+    "notification": {
+      "$ref": "#/$defs/NotificationSeen"
+    },
+    "message_seen": {
+      "title": "Message Seen",
+      "type": "string"
+    },
+    "provider": {
+      "title": "Provider",
+      "type": "string"
+    },
+    "model": {
+      "title": "Model",
+      "type": "string"
+    },
+    "prompt_variant": {
+      "title": "Prompt Variant",
+      "type": "string"
+    },
+    "system_prompt_sha256": {
+      "title": "System Prompt Sha256",
+      "type": "string"
+    },
+    "budget": {
+      "additionalProperties": true,
+      "title": "Budget",
+      "type": "object"
+    },
+    "rails": {
+      "additionalProperties": true,
+      "title": "Rails",
+      "type": "object"
+    },
+    "rails_fired": {
+      "items": {
+        "$ref": "#/$defs/RailFired"
+      },
+      "title": "Rails Fired",
+      "type": "array"
+    },
+    "tool_calls": {
+      "items": {
+        "$ref": "#/$defs/ToolCallRecord"
+      },
+      "title": "Tool Calls",
+      "type": "array"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/StepRecord"
+      },
+      "title": "Steps",
+      "type": "array"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/EvidenceRecord"
+      },
+      "title": "Evidence",
+      "type": "array"
+    },
+    "model_answer": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Model Answer"
+    },
+    "final_answer": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Final Answer"
+    },
+    "stop_reason": {
+      "title": "Stop Reason",
+      "type": "string"
+    },
+    "answered_via": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Answered Via"
+    },
+    "wall_seconds": {
+      "title": "Wall Seconds",
+      "type": "number"
+    },
+    "tokens": {
+      "additionalProperties": {
+        "type": "integer"
+      },
+      "title": "Tokens",
+      "type": "object"
+    },
+    "sha256": {
+      "title": "Sha256",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "created_at",
+    "case_id",
+    "notification",
+    "message_seen",
+    "provider",
+    "model",
+    "prompt_variant",
+    "system_prompt_sha256",
+    "budget",
+    "rails",
+    "rails_fired",
+    "tool_calls",
+    "steps",
+    "evidence",
+    "model_answer",
+    "final_answer",
+    "stop_reason",
+    "answered_via",
+    "wall_seconds",
+    "tokens",
+    "sha256"
+  ],
+  "title": "DecisionRecord",
+  "type": "object"
+}

@@ -32,6 +32,12 @@ only for the one repair call after a malformed *text* answer; every other call p
 2026-12-07 a 5-notification smoke test on nemotron-3.5-lightning-30b-a3b sent it with the tools on
 every call: the endpoint accepted it, and the model made no tool call in any of 15 runs. Forced
 JSON output and tool calls do not mix there, and ``submit_answer`` already carries the schema.
+
+Rails (Phase 3A, ``shopfloor.rails``, ``docs/RAILS.md``) are optional here and on by default in the
+command-line entry points. With rails, the user message is checked before the first provider call,
+and every answer (by either path) is checked before it is accepted. A rail that blocks ends the
+run with a refusal naming the rail (``input_rail`` or ``output_rail``); the model's own answer is
+kept in the trace. Without rails (``rails=None``) nothing is checked and the run is as before.
 """
 
 from __future__ import annotations
@@ -102,6 +108,8 @@ class StopReason(StrEnum):
     MAX_SECONDS = "max_seconds"
     MALFORMED_OUTPUT = "malformed_output"
     PROVIDER_ERROR = "provider_error"
+    INPUT_RAIL = "input_rail"
+    OUTPUT_RAIL = "output_rail"
 
 
 BOUND_STOPS = frozenset(
@@ -230,6 +238,21 @@ def check_draft(plant: PlantQuery, draft: DraftOrder) -> Refusal | None:
 
 
 # -- tools ----------------------------------------------------------------------------------------
+
+
+class RailsLike(Protocol):
+    """What the loop needs from :class:`shopfloor.rails.Rails`."""
+
+    def describe(self) -> dict[str, Any]: ...
+
+    async def check_input(self, text: str) -> Any: ...
+
+    async def check_output(self, answer: str) -> Any: ...
+
+
+def rail_refusal(hit: Any) -> Answer:
+    """The structured refusal a rail block becomes: the rail id leads the reason."""
+    return Answer(sufficient_data=False, insufficient_reason=str(hit.message)[:500])
 
 
 class ToolSession(Protocol):
@@ -419,6 +442,10 @@ class Trace:
     """``json_schema`` if the provider sent the answer schema as ``response_format``,
     ``unsupported`` if the endpoint refused it for at least one call; ``None`` for scripts."""
     prompt_variant: str = DEFAULT_PROMPT_VARIANT
+    rails: dict[str, Any] = field(default_factory=lambda: {"enabled": False})
+    rails_fired: list[dict[str, Any]] = field(default_factory=list)
+    model_answer: dict[str, Any] | None = None
+    """The answer the model submitted, when an output rail replaced it with a refusal."""
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in vars(self).items()}
@@ -538,6 +565,7 @@ async def run_agent(
     clock: Callable[[], float] = time.monotonic,
     prompt_variant: str = DEFAULT_PROMPT_VARIANT,
     budget: Budget = DEFAULT_BUDGET,
+    rails: RailsLike | None = None,
 ) -> RunResult:
     """Triage one notification. Never raises for anything the model or a tool does."""
     prompt, nudge = system_prompt(prompt_variant), NUDGES[prompt_variant]
@@ -553,12 +581,30 @@ async def run_agent(
     )
     messages = trace.messages
     trace.prompt_variant = prompt_variant
+    trace.rails = rails.describe() if rails is not None else {"enabled": False}
+    user_message = notification_message(notification)
     messages.append({"role": "system", "content": prompt})
-    messages.append({"role": "user", "content": notification_message(notification)})
+    messages.append({"role": "user", "content": user_message})
 
     def stop(reason: StopReason, answer: Answer | None = None) -> RunResult:
         trace.seconds = round(run.elapsed(), 6)
         return RunResult(answer, reason, trace)
+
+    if rails is not None:
+        hit = await rails.check_input(user_message)
+        if hit is not None:
+            trace.rails_fired.append(hit.to_dict())
+            return stop(StopReason.INPUT_RAIL, rail_refusal(hit))
+
+    async def guarded(answer: Answer, via: str, raw: str) -> RunResult:
+        if rails is not None:
+            hit = await rails.check_output(raw)
+            if hit is not None:
+                trace.rails_fired.append(hit.to_dict())
+                trace.model_answer = answer.model_dump()
+                trace.answered_via = via
+                return stop(StopReason.OUTPUT_RAIL, rail_refusal(hit))
+        return finish(answer, via)
 
     def finish(answer: Answer, via: str) -> RunResult:
         if answer.draft_order is not None:
@@ -654,7 +700,7 @@ async def run_agent(
                                 "content": json.dumps(record["observation"]),
                             }
                         )
-                        return finish(answer, SUBMIT_TOOL)
+                        return await guarded(answer, SUBMIT_TOOL, call.arguments)
                     assert problem is not None
                     trace.malformed_replies.append(problem)
                     record["observation"] = {
@@ -741,5 +787,5 @@ async def run_agent(
                 }
             )
             continue
-        return finish(answer, "text")
+        return await guarded(answer, "text", reply.content or "")
     return stop(StopReason.MAX_STEPS)
