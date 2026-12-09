@@ -7,7 +7,16 @@ from typing import Any
 
 import pytest
 
-from shopfloor.arms import Pooled, names_a_record, pool, select, verdict
+from shopfloor.arms import (
+    Pooled,
+    names_a_record,
+    outcome,
+    pool,
+    select,
+    transition_table,
+    transitions,
+    verdict,
+)
 from shopfloor.evaluate import Truth, record_ids
 from shopfloor.query import PlantQuery
 
@@ -112,3 +121,72 @@ def test_pool_rescoring_matches_the_harness_on_the_sample(dataset: tuple[Path, P
     assert (p.refusals, p.refusals_naming_a_record) == (2, 0)
     assert p.stop_reasons == {"final_answer": 2, "max_steps": 2} and p.within_budget == 2
     assert p.nudged is None
+
+
+def test_transitions_pair_runs_by_pass_and_notification(dataset: tuple[Path, Path]) -> None:
+    truth = Truth.load(dataset[1])
+    labelled = sorted(n for n, f in truth.label.items() if f is not None)[:2]
+    no_cause = next(n for n, f in truth.label.items() if f is None)
+    sample = [*labelled, no_cause]
+    entity = truth.entity[truth.label[labelled[0]]]  # type: ignore[index]
+    right = {
+        "sufficient_data": True,
+        "causes": [{"bucket": entity[0], "entity_id": entity[1], "hypothesis": "h"}],
+    }
+    wrong = {
+        "sufficient_data": True,
+        "causes": [{"bucket": "equipment", "entity_id": "XX-99", "hypothesis": "h"}],
+    }
+    refusal = {"sufficient_data": False, "causes": []}
+
+    def run(nid: str, answer: Any, steps: int) -> dict[str, Any]:
+        return {"notification_id": nid, "answer": answer, "trace": {"steps": [{}] * steps}}
+
+    def result(passes: list[tuple[int, bool, list[dict[str, Any]]]]) -> dict[str, Any]:
+        return {"passes": [{"repeat": r, "valid": v, "runs": runs} for r, v, runs in passes]}
+
+    before = result(
+        [
+            (
+                1,
+                True,
+                [run(labelled[0], None, 8), run(labelled[1], None, 8), run(no_cause, None, 8)],
+            ),
+            (
+                2,
+                True,
+                [run(labelled[0], refusal, 3), run(labelled[1], None, 8), run(no_cause, None, 8)],
+            ),
+            (3, False, []),
+        ]
+    )
+    after = result(
+        [
+            (
+                1,
+                True,
+                [run(labelled[0], right, 12), run(labelled[1], wrong, 15), run(no_cause, None, 2)],
+            ),
+            (
+                2,
+                True,
+                [run(labelled[0], refusal, 4), run(labelled[1], None, 16), run(no_cause, None, 2)],
+            ),
+            (
+                3,
+                True,
+                [run(labelled[0], right, 5), run(labelled[1], right, 5), run(no_cause, None, 2)],
+            ),
+        ]
+    )
+    t = transitions(("v2", before), ("A", after), sample, truth)
+    assert sum(t.counts.values()) == 4  # pass 3 is invalid in v2; no-cause runs are not paired
+    assert t.counts[("no answer", "cause, top-1 right")] == 1
+    assert t.counts[("no answer", "cause, top-1 wrong")] == 1
+    assert t.counts[("no answer", "no answer")] == 1
+    assert t.counts[("refused", "refused")] == 1
+    assert t.steps[("no answer", "cause, top-1 wrong")] == [15]
+    assert outcome(run(labelled[0], wrong, 1), truth) == "cause, top-1 wrong"
+    table = transition_table(t)
+    assert "| no answer | 1 | 0 | 1 | 1 | 3 |" in table
+    assert "no answer -> cause, top-1 wrong: 1 runs, median 15, max 15" in table
