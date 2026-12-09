@@ -166,3 +166,171 @@ above 0.115 while keeping labelled refusals under 20 % and no-cause behaviour at
 What this does not prove: that the 30B cannot diagnose these faults. 30 notifications × 3 repeats
 at temperature 0 is a small, correlated sample, and every arm was held to the same eight-step
 budget that most of its runs did not fit inside.
+
+## 2B-A4: is the ceiling the model, or the step budget?
+
+Two experiments on the same sample (`eval/samples/dev-arms-30.txt`, sha256
+`5d0f3a41d2f1e1efa24e1f930312847f819e11267b970a5205f986eeded24c64`), 3 repeats each, scored by the
+unchanged `score`. Prompt text, split, sample and metrics are unchanged. Run **B** first, then **A**.
+
+| | Experiment B | Experiment A |
+|---|---|---|
+| Model | `nvidia/nemotron-3-ultra-550b-a55b` | `nvidia/nemotron-3.5-lightning-30b-a3b` |
+| Prompt variant | catalogue | legacy |
+| Budget (steps / tool calls / tokens per call / s) | 8 / 12 / 2048 / 120 (defaults) | 16 / 24 / 2048 / 240 (CLI flags) |
+| Committed run | `out/eval/arms/ultra-catalogue/` (`8749ce1`) | `out/eval/arms/legacy-steps16/` (`b397f76`) |
+| Run at | 2026-12-09 09:09–11:31 local | 2026-12-09 11:32–12:34 local |
+| Valid passes | 3 of 3, 0 provider errors | 3 of 3, 0 provider errors |
+| Provider requests | 655 (7.3 per notification) | 816 (9.1 per notification) |
+| Prompt / completion tokens | 5,085,279 / 287,123 | 6,575,354 / 320,622 |
+
+**Model id.** The brief named `nvidia/nemotron-3.5-ultra-550b`. The endpoint returned 404 for it
+on the first 10 runs, so the abort rule stopped the attempt and nothing was written. That log is
+kept at `out/eval/arms/ultra-catalogue-attempt1-404.log`. `/v1/models` lists
+`nvidia/nemotron-3-ultra-550b-a55b` as the only Ultra the endpoint serves. B used it. It is a
+Nemotron 3 model, not 3.5.
+
+**Why catalogue for B.** Catalogue is the arm the 2B-A3 rule would have selected if its top-1 had
+cleared the bar. It was the only arm with a correct cause and the only one under 20 % refusals on
+labelled runs. Running Ultra with the same variant and budget means only the model differs from
+the 30B catalogue run.
+
+**The budget flags.** `--max-steps`, `--max-tool-calls` and `--max-seconds` override the budget for
+one run and are recorded in `config.limits` and in the report header. The defaults stay at 8 / 12 /
+120, and a test asserts them. A did not raise tokens per call: it stayed at 2048, so only steps,
+tool calls and time changed.
+
+### Table
+
+From `python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run ... --arm "ultra catalogue" --arm "legacy 16 steps"`:
+
+| | 30B before | 30B after (v2) | catalogue | ultra catalogue (B) | legacy 16 steps (A) |
+|---|---|---|---|---|---|
+| Valid passes used | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Runs | 90 | 90 | 90 | 90 | 90 |
+| Stop reasons | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 | final_answer 38, max_steps 49, max_tokens 3 | final_answer 19, malformed_output 16, max_seconds 17, max_steps 14, max_tokens 24 | final_answer 80, max_tokens 10 |
+| Within budget | 34/90 (0.378) | 46/90 (0.511) | 38/90 (0.422) | 35/90 (0.389) | 80/90 (0.889) |
+| Reached the nudge | n/a | 87/90 (0.967) | 89/90 (0.989) | 79/90 (0.878) | 0/90 (0.000) |
+| Labelled: top-1 | 10/72 (0.139) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) |
+| Labelled: top-3 | 11/72 (0.153) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) |
+| Labelled: refused | 1/72 (0.014) | 25/72 (0.347) | 14/72 (0.194) | 15/72 (0.208) | 52/72 (0.722) |
+| Labelled: no answer | 43/72 | 42/72 | 47/72 | 57/72 | 9/72 |
+| No cause: refused correctly | 4/18 (0.222) | 16/18 (0.889) | 11/18 (0.611) | 4/18 (0.222) | 17/18 (0.944) |
+| No cause: invented a cause | 1/18 (0.056) | 0/18 (0.000) | 2/18 (0.111) | 0/18 (0.000) | 0/18 (0.000) |
+| No cause: no answer | 13/18 (0.722) | 2/18 (0.111) | 5/18 (0.278) | 14/18 (0.778) | 1/18 (0.056) |
+| Refusals naming a record | 2/5 (0.400) | 39/41 (0.951) | 23/25 (0.920) | 19/19 (1.000) | 67/69 (0.971) |
+| Tokens per notification (mean) | 59,385 | 60,662 | 58,036 | 59,693 | 76,622 |
+| Seconds per notification (median) | 26.0 | 23.3 | 26.3 | 89.9 | 40.7 |
+| Seconds per notification (mean) | 27 | 291 | 28 | 95 | 41 |
+
+The "labelled: no answer" row is the total of the outcome tables below. The rule from 2B-A3 rejects
+both: B fails top-1, labelled refusals (0.208) and no-cause behaviour (4/18 against 16/18); A fails
+top-1 and labelled refusals (0.722). The NVIDIA endpoint charges nothing, so cost is given as
+tokens: Ultra used about as many tokens per notification as the 30B under the same budget, and
+took 3.4 times as long (median). A used 26 % more tokens than v2 and 1.7 times its median time.
+
+### B: does the larger model help at eight steps?
+
+No. Top-1 stayed at 0/72 on every pass, against 6/72 for the 30B with the same prompt and budget.
+Labelled runs with no answer rose from 47 to 57 instead of falling. Paired by pass and
+notification against the 30B catalogue run:
+
+| rows catalogue, columns ultra catalogue | no answer | refused | cause, top-1 right | cause, top-1 wrong | total |
+|---|---|---|---|---|---|
+| no answer | 40 | 7 | 0 | 0 | 47 |
+| refused | 10 | 4 | 0 | 0 | 14 |
+| cause, top-1 right | 2 | 4 | 0 | 0 | 6 |
+| cause, top-1 wrong | 5 | 0 | 0 | 0 | 5 |
+| total | 57 | 15 | 0 | 0 | 72 |
+
+Ultra seldom ran out of steps. Over its 90 runs, it stopped on the per-call token cap 24 times,
+on the 120 s limit 17 times and on malformed output 16 times, against 14 times on `max_steps`. The
+default budget was set for the 30B, and Ultra did not fit inside it.
+
+*What B does and does not decide.* It decides that, at the default budget and with the catalogue
+prompt, this Ultra does not do better than the 30B on this sample: it gives no causes at all. It
+does not decide that a larger model cannot do better. Most of B's no-answers hit the per-call token
+or time limits, not the step limit, so B tests "Ultra inside a 30B-sized budget". It does not test
+Ultra's diagnostic ability. *Falsifying experiment:* the same Ultra, catalogue, 8 steps, with
+`max_tokens_per_call` and `max_seconds` raised until fewer than 10 % of runs stop on them. If top-1
+then rises above 0.115, the model was the ceiling after all. (That needs a per-call token flag, which
+this brief did not add.)
+
+### A: does the 30B answer when it has the steps?
+
+It answers, but never with the right cause. Of v2's 42 labelled no-answer runs, 38 now end in an
+answer: 29 in a refusal and 9 in a cause whose top-1 is wrong. None is right. 4 still give no answer.
+Paired by pass and notification against v2:
+
+| rows 30B after (v2), columns legacy 16 steps | no answer | refused | cause, top-1 right | cause, top-1 wrong | total |
+|---|---|---|---|---|---|
+| no answer | 4 | 29 | 0 | 9 | 42 |
+| refused | 2 | 21 | 0 | 2 | 25 |
+| cause, top-1 right | 0 | 0 | 0 | 0 | 0 |
+| cause, top-1 wrong | 3 | 2 | 0 | 0 | 5 |
+| total | 9 | 52 | 0 | 11 | 72 |
+
+Provider calls the A run used, per transition (median, max):
+
+- no answer → no answer: 4 runs, median 10, max 10
+- no answer → refused: 29 runs, median 10, max 11
+- no answer → cause, top-1 wrong: 9 runs, median 9, max 10
+- refused → no answer: 2 runs, median 8, max 8
+- refused → refused: 21 runs, median 9, max 12
+- refused → cause, top-1 wrong: 2 runs, median 8, max 9
+- cause, top-1 wrong → no answer: 3 runs, median 10, max 10
+- cause, top-1 wrong → refused: 2 runs, median 10, max 10
+
+No run in A used more than 12 of its 16 provider calls, and none stopped on `max_steps`. Its 10
+no-answers all stopped on the per-call token cap, and no run reached the nudge at step 15. So no
+wrong cause was reached after 15 steps. The 11 wrong causes took 7–10 calls, and they are not near
+misses:
+
+- 7 are on F01 (a material lot): 6 put the cause in the process bucket (DG-01 four times,
+  FL-01, FB-2605-006), 1 names another lot.
+- 4 are on F03 (machine MX-02): 3 name an aluminium lot, 1 names MX-01.
+
+By fault, the 72 labelled runs end as follows:
+
+| Fault | Refused | Cause, top-1 wrong | No answer |
+|---|---|---|---|
+| F01 | 10 | 7 | 1 |
+| F03 | 8 | 4 | 6 |
+| F04 | 18 | 0 | 0 |
+| F06 | 16 | 0 | 2 |
+
+F06 is refused 16 times out of 18. Every correct top-1 by any 30B run on this sample was F06, so
+the legacy prompt with room to finish refuses the one fault the 30B has ever found. No-cause
+behaviour is the best of any run: 17 of 18 refused correctly, none invented, and 67 of 69 refusals
+name a record that exists.
+
+*What A does and does not decide.* It decides that the eight-step budget explains the no-answers:
+given 16 steps, 38 of v2's 42 no-answers became answers well inside the budget. It also decides
+that the budget does not explain top-1. The answers the extra steps produced are refusals or wrong
+causes, none right. It does not decide whether the legacy prompt causes the refusals, because the
+prompt was held fixed. *Falsifying experiment:* the catalogue variant on the 30B at 16 / 24 / 240,
+on the same sample. If its top-1 rises above 0.115 with labelled refusals under 20 %, the budget
+was the binding constraint for that prompt.
+
+### Recommendation
+
+**The number Phase 4 must beat: root-cause top-1 = 0/72 (0.000)** on this sample. It comes from
+experiment A: the 30B that Phase 4 would adapt, with the legacy prompt, at 16 / 24 / 240, where
+89 % of runs finish inside the budget. A LoRA cannot beat it by finishing more runs; only by naming
+right causes. The bar is the floor, and any correct cause clears it. A LoRA that only clears it has
+not shown it is useful. Usefulness still needs the 2B-A3 rule's 0.115, with labelled refusals under
+20 % and no-cause behaviour held at A's 17/18 refused correctly and 0 invented.
+
+**Model or budget?** The evidence supports neither as the explanation for top-1:
+
+- **Budget:** more budget removed the no-answers (42 → 9) and produced no right cause.
+- **Model:** a 550B model at the same budget gave no causes at all.
+
+The budget explains the no-answers only. B cannot clear the model, because its runs hit the
+per-call token and time limits. On this evidence, what holds top-1 at zero is the 30B's reasoning
+once it has the records. With the legacy prompt it refuses, or names the wrong kind of entity (a
+process or machine for a material-lot fault, a lot for a machine fault).
+
+What this does not prove: 30 notifications × 3 repeats at temperature 0 is a small, correlated
+sample. Neither experiment changed the prompt and the budget together. Ultra was not given a budget
+that fits it.
