@@ -462,3 +462,86 @@ does not, framing is not the lever, and Phase 4 is the remaining path (`docs/ROA
 
 Ultra runs on this arm only if the 30B lands close to the bar. Close means a top-1 within 0.03 of
 0.139 on either side. Decided here, before the run.
+
+### Result (`be15567`)
+
+All 3 passes valid, 0 provider errors, 1 transport retry (a 503). Produced by
+`python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run "30B before=out/eval/dev-lightning" --run "30B after (v2)=out/eval/dev-lightning-v2" --run "catalogue=out/eval/arms/catalogue" --run "candidate-first=out/eval/arms/candidate-first" --arm candidate-first --falsifier candidate-first --candidate-hits --candidates candidate-first`:
+
+| | 30B before | 30B after (v2) | catalogue | candidate-first |
+|---|---|---|---|---|
+| Valid passes used | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Runs | 90 | 90 | 90 | 90 |
+| Stop reasons | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 | final_answer 38, max_steps 49, max_tokens 3 | final_answer 54, malformed_output 3, max_seconds 1, max_steps 23, max_tokens 9 |
+| Within budget | 34/90 (0.378) | 46/90 (0.511) | 38/90 (0.422) | 57/90 (0.633) |
+| Reached the nudge | n/a | 87/90 (0.967) | 89/90 (0.989) | 82/90 (0.911) |
+| Labelled: top-1 | 10/72 (0.139) | 0/72 (0.000) | 6/72 (0.083) | **35/72 (0.486)** |
+| Labelled: top-3 | 11/72 (0.153) | 0/72 (0.000) | 6/72 (0.083) | 38/72 (0.528) |
+| Labelled: refused | 1/72 (0.014) | 25/72 (0.347) | 14/72 (0.194) | 0/72 (0.000) |
+| No cause: refused correctly | 4/18 (0.222) | 16/18 (0.889) | 11/18 (0.611) | 10/18 (0.556) |
+| No cause: invented a cause | 1/18 (0.056) | 0/18 (0.000) | 2/18 (0.111) | 3/18 (0.167) |
+| No cause: no answer | 13/18 (0.722) | 2/18 (0.111) | 5/18 (0.278) | 5/18 (0.278) |
+| Refusals naming a record | 2/5 (0.400) | 39/41 (0.951) | 23/25 (0.920) | **9/10 (0.900)** |
+| Tokens per notification (mean) | 59,385 | 60,662 | 58,036 | 60,699 |
+| Seconds per notification (median) | 26.0 | 23.3 | 26.3 | 45.6 |
+| Seconds per notification (mean) | 27 | 291 | 28 | 49 |
+
+Labelled runs, candidate-first: 35 right at top-1, 6 wrong, 0 refused, 31 no answer. The 31
+no-answers stopped on max_steps 20, max_tokens 8, malformed_output 2 and max_seconds 1.
+
+**Candidate use** (same command):
+
+- the tool alone puts the labelled entity in its list for 24/24 labelled notifications, at rank 1
+  for 24/24;
+- runs that called `candidate_causes`: 90/90. Labelled runs whose list held the labelled entity:
+  72/72;
+- labelled runs that chose a candidate as top-1: 41/72. **Of those, chosen without citing a record
+  the tool gave for it: 0/41.** All 35 right answers cite the supporting record;
+- the 6 wrong top-1 answers all name a material lot other than the rank-1 candidate: four on
+  F03 notifications (the right entity is `MX-02`), two on F01 notifications;
+- the 3 invented causes on no-cause notifications are all candidates: `MX-01` once and `MX-03`
+  twice, which the tool listed only for a maintenance entry in the window (tier 3).
+
+**Cost and latency.** 667 provider requests and 5,462,937 tokens (5,151,643 prompt, 311,294
+completion) over the 90 runs. Wall time 1356 s, 1566 s and 1453 s for the three passes. Median 45.6 s
+per notification, against 26.3 s for the catalogue arm on the same budget: the model spends its
+steps verifying rather than stopping early. The tool itself takes 15 ms median, 187 ms max, inside
+the protocol.
+
+Ultra was not run: 0.486 is not within 0.03 of 0.139.
+
+### Verdict
+
+**Not cleared.** `falsifier_2c`: "refusals naming a record 0.900 are below 0.95". Top-1 is 35/72 =
+0.486, above 0.139, but refusals naming a record are 9/10 = 0.900, and the pre-registered exit
+needs both.
+
+The one refusal that fails is pass 3, QN-00004, a no-cause notification. It refused correctly and
+did list maintenance IDs, but wrote them with a non-breaking hyphen (U+2011, `ML‑00001`), so they
+are not the IDs in the plant model and the scorer's ID match does not find them. The metric is
+unchanged from the one every earlier arm was scored with, and the verdict stands as scored. With 10
+refusals in all, one refusal moves the rate by 0.10.
+
+### Reading
+
+- **Record access with a ranked list is a large lever on top-1.** It moves top-1 from 0.139 to 0.486
+  and labelled refusals to zero, and every right answer cites the record that supports it. 18 of the
+  43 labelled runs that "30B before" left unanswered are right here.
+- **This is not framing alone.** The tool gives the model certificate values and maintenance
+  measurements that no earlier tool returned, and on this sample its rank 1 is always the labelled
+  entity. The arm cannot separate "choosing is easier than constructing" from "the deciding record
+  is now readable". The 0/41 count shows the model did not choose without the record. It does not
+  show the model would find the cause if the list were less clean.
+- **It costs honesty on no-cause notifications.** Invented causes rise to 3/18, against 0/18 for v2,
+  and correct refusals fall to 10/18 against 16/18. A listed maintenance entry is enough for the
+  model to name a machine.
+- **The budget is still the main loss.** 31/72 labelled runs end with no answer, mostly at 8 steps.
+- **The falsifier did what it was written to do.** It fails on refusal hygiene, not on top-1, and by
+  one refusal whose IDs were typed with the wrong hyphen.
+
+**What Phase 4 inherits:** with the plant's anomalous records ranked in front of it, the base 30B
+names the right entity in 35/72 labelled runs (0.486) and never without citing the record, yet it
+leaves 31/72 unanswered at 8 steps, names a maintenance-only candidate as the cause in 3/18 no-cause
+runs, and misses the 0.95 refusal bar by one refusal, so a tuned model has to beat 0.486 on this arm
+while keeping no-cause runs at v2's 0/18 invented and refusals naming a record at 0.95, with IDs
+written exactly as the plant writes them.

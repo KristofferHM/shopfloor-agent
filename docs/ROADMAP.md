@@ -66,6 +66,8 @@ which diagnoses above 0.139 top-1. The roadmap asked for a committed baseline, n
   held at 0.95 or better. If it does not clear that bar, the framing is not the lever and Phase 4 is the only
   remaining path — recorded in `docs/ROADMAP-REVIEW.md`.
 
+**Failed, 9 December 2026.** Top-1 35/72 = 0.486 clears 0.139, but refusals naming a record are 9/10 = 0.900, below 0.95 (`docs/PHASE-2-REPORT.md`, Phase 2C).
+
 ## Phase 4 — Domain adaptation (LoRA)
 
 - Training set built from Phase 1 data (notification → structured triage), strictly separated from
