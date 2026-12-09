@@ -169,20 +169,20 @@ budget that most of its runs did not fit inside.
 
 ## 2B-A4: is the ceiling the model, or the step budget?
 
-Two experiments on the same sample (`eval/samples/dev-arms-30.txt`, sha256
+Two experiments, and a rerun of B (B2), on the same sample (`eval/samples/dev-arms-30.txt`, sha256
 `5d0f3a41d2f1e1efa24e1f930312847f819e11267b970a5205f986eeded24c64`), 3 repeats each, scored by the
 unchanged `score`. Prompt text, split, sample and metrics are unchanged. Run **B** first, then **A**.
 
-| | Experiment B | Experiment A |
-|---|---|---|
-| Model | `nvidia/nemotron-3-ultra-550b-a55b` | `nvidia/nemotron-3.5-lightning-30b-a3b` |
-| Prompt variant | catalogue | legacy |
-| Budget (steps / tool calls / tokens per call / s) | 8 / 12 / 2048 / 120 (defaults) | 16 / 24 / 2048 / 240 (CLI flags) |
-| Committed run | `out/eval/arms/ultra-catalogue/` (`8749ce1`) | `out/eval/arms/legacy-steps16/` (`b397f76`) |
-| Run at | 2026-12-09 09:09–11:31 local | 2026-12-09 11:32–12:34 local |
-| Valid passes | 3 of 3, 0 provider errors | 3 of 3, 0 provider errors |
-| Provider requests | 655 (7.3 per notification) | 816 (9.1 per notification) |
-| Prompt / completion tokens | 5,085,279 / 287,123 | 6,575,354 / 320,622 |
+| | Experiment B | Experiment B2 | Experiment A |
+|---|---|---|---|
+| Model | `nvidia/nemotron-3-ultra-550b-a55b` | `nvidia/nemotron-3-ultra-550b-a55b` | `nvidia/nemotron-3.5-lightning-30b-a3b` |
+| Prompt variant | catalogue | catalogue | legacy |
+| Budget (steps / tool calls / tokens per call / s) | 8 / 12 / 2048 / 120 (defaults) | 8 / 12 / 2048 / 600 (`--max-seconds 600`) | 16 / 24 / 2048 / 240 (CLI flags) |
+| Committed run | `out/eval/arms/ultra-catalogue/` (`8749ce1`) | `out/eval/arms/ultra-catalogue-600s/` (`27b67a5`) | `out/eval/arms/legacy-steps16/` (`b397f76`) |
+| Run at | 2026-12-09 09:09–11:31 local | 2026-12-09 13:03–16:31 local | 2026-12-09 11:32–12:34 local |
+| Valid passes | 3 of 3, 0 provider errors | 3 of 3, 0 provider errors (7 transport retries) | 3 of 3, 0 provider errors |
+| Provider requests | 655 (7.3 per notification) | 681 (7.6 per notification) | 816 (9.1 per notification) |
+| Prompt / completion tokens | 5,085,279 / 287,123 | 5,367,250 / 306,995 | 6,575,354 / 320,622 |
 
 **Model id.** The brief named `nvidia/nemotron-3.5-ultra-550b`. The endpoint returned 404 for it
 on the first 10 runs, so the abort rule stopped the attempt and nothing was written. That log is
@@ -202,26 +202,26 @@ tool calls and time changed.
 
 ### Table
 
-From `python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run ... --arm "ultra catalogue" --arm "legacy 16 steps"`:
+From `python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run ... --arm "ultra catalogue" --arm "ultra catalogue 600 s" --arm "legacy 16 steps"`:
 
-| | 30B before | 30B after (v2) | catalogue | ultra catalogue (B) | legacy 16 steps (A) |
-|---|---|---|---|---|---|
-| Valid passes used | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
-| Runs | 90 | 90 | 90 | 90 | 90 |
-| Stop reasons | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 | final_answer 38, max_steps 49, max_tokens 3 | final_answer 19, malformed_output 16, max_seconds 17, max_steps 14, max_tokens 24 | final_answer 80, max_tokens 10 |
-| Within budget | 34/90 (0.378) | 46/90 (0.511) | 38/90 (0.422) | 35/90 (0.389) | 80/90 (0.889) |
-| Reached the nudge | n/a | 87/90 (0.967) | 89/90 (0.989) | 79/90 (0.878) | 0/90 (0.000) |
-| Labelled: top-1 | 10/72 (0.139) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) |
-| Labelled: top-3 | 11/72 (0.153) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) |
-| Labelled: refused | 1/72 (0.014) | 25/72 (0.347) | 14/72 (0.194) | 15/72 (0.208) | 52/72 (0.722) |
-| Labelled: no answer | 43/72 | 42/72 | 47/72 | 57/72 | 9/72 |
-| No cause: refused correctly | 4/18 (0.222) | 16/18 (0.889) | 11/18 (0.611) | 4/18 (0.222) | 17/18 (0.944) |
-| No cause: invented a cause | 1/18 (0.056) | 0/18 (0.000) | 2/18 (0.111) | 0/18 (0.000) | 0/18 (0.000) |
-| No cause: no answer | 13/18 (0.722) | 2/18 (0.111) | 5/18 (0.278) | 14/18 (0.778) | 1/18 (0.056) |
-| Refusals naming a record | 2/5 (0.400) | 39/41 (0.951) | 23/25 (0.920) | 19/19 (1.000) | 67/69 (0.971) |
-| Tokens per notification (mean) | 59,385 | 60,662 | 58,036 | 59,693 | 76,622 |
-| Seconds per notification (median) | 26.0 | 23.3 | 26.3 | 89.9 | 40.7 |
-| Seconds per notification (mean) | 27 | 291 | 28 | 95 | 41 |
+| | 30B before | 30B after (v2) | catalogue | ultra catalogue (B) | ultra catalogue 600 s (B2) | legacy 16 steps (A) |
+|---|---|---|---|---|---|---|
+| Valid passes used | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Runs | 90 | 90 | 90 | 90 | 90 | 90 |
+| Stop reasons | final_answer 34, max_steps 50, max_tokens 6 | final_answer 46, max_seconds 1, max_steps 43 | final_answer 38, max_steps 49, max_tokens 3 | final_answer 19, malformed_output 16, max_seconds 17, max_steps 14, max_tokens 24 | final_answer 22, malformed_output 26, max_steps 20, max_tokens 22 | final_answer 80, max_tokens 10 |
+| Within budget | 34/90 (0.378) | 46/90 (0.511) | 38/90 (0.422) | 35/90 (0.389) | 48/90 (0.533) | 80/90 (0.889) |
+| Reached the nudge | n/a | 87/90 (0.967) | 89/90 (0.989) | 79/90 (0.878) | 82/90 (0.911) | 0/90 (0.000) |
+| Labelled: top-1 | 10/72 (0.139) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) | 0/72 (0.000) |
+| Labelled: top-3 | 11/72 (0.153) | 0/72 (0.000) | 6/72 (0.083) | 0/72 (0.000) | 0/72 (0.000) | 0/72 (0.000) |
+| Labelled: refused | 1/72 (0.014) | 25/72 (0.347) | 14/72 (0.194) | 15/72 (0.208) | 8/72 (0.111) | 52/72 (0.722) |
+| Labelled: no answer | 43/72 | 42/72 | 47/72 | 57/72 | 60/72 | 9/72 |
+| No cause: refused correctly | 4/18 (0.222) | 16/18 (0.889) | 11/18 (0.611) | 4/18 (0.222) | 9/18 (0.500) | 17/18 (0.944) |
+| No cause: invented a cause | 1/18 (0.056) | 0/18 (0.000) | 2/18 (0.111) | 0/18 (0.000) | 1/18 (0.056) | 0/18 (0.000) |
+| No cause: no answer | 13/18 (0.722) | 2/18 (0.111) | 5/18 (0.278) | 14/18 (0.778) | 8/18 (0.444) | 1/18 (0.056) |
+| Refusals naming a record | 2/5 (0.400) | 39/41 (0.951) | 23/25 (0.920) | 19/19 (1.000) | 17/17 (1.000) | 67/69 (0.971) |
+| Tokens per notification (mean) | 59,385 | 60,662 | 58,036 | 59,693 | 63,047 | 76,622 |
+| Seconds per notification (median) | 26.0 | 23.3 | 26.3 | 89.9 | 120.0 | 40.7 |
+| Seconds per notification (mean) | 27 | 291 | 28 | 95 | 138 | 41 |
 
 The "labelled: no answer" row is the total of the outcome tables below. The rule from 2B-A3 rejects
 both: B fails top-1, labelled refusals (0.208) and no-cause behaviour (4/18 against 16/18); A fails
@@ -255,6 +255,47 @@ Ultra's diagnostic ability. *Falsifying experiment:* the same Ultra, catalogue, 
 `max_tokens_per_call` and `max_seconds` raised until fewer than 10 % of runs stop on them. If top-1
 then rises above 0.115, the model was the ceiling after all. (That needs a per-call token flag, which
 this brief did not add.)
+
+### B2: Ultra with a 600 s clock
+
+B lost 17 of 90 runs to the 120 s limit, so B2 reran it with `--max-seconds 600` and everything
+else unchanged: same model, catalogue prompt, 8 steps, 12 tool calls, 2048 tokens per call, same
+sample, 3 repeats. The longest B2 run took 394 s, and no run stopped on the clock.
+
+**The clock was a confound in B, but it was not what held Ultra down.** With a clock it never hit,
+top-1 is still 0/72 on every pass, and labelled runs with no answer went from 57 to 60. The 17
+runs the clock had stopped now end on other limits: `malformed_output` rose from 16 to 26 and
+`max_steps` from 14 to 20, while `max_tokens` held at 22 (B: 24). Paired by pass and notification
+against B:
+
+| rows ultra catalogue, columns ultra catalogue 600 s | no answer | refused | cause, top-1 right | cause, top-1 wrong | total |
+|---|---|---|---|---|---|
+| no answer | 50 | 4 | 0 | 3 | 57 |
+| refused | 10 | 4 | 0 | 1 | 15 |
+| cause, top-1 right | 0 | 0 | 0 | 0 | 0 |
+| cause, top-1 wrong | 0 | 0 | 0 | 0 | 0 |
+| total | 60 | 8 | 0 | 4 | 72 |
+
+The four causes that did go through all have the wrong top-1. The 2B-A3 rule rejects B2 on top-1,
+on no-cause behaviour (9/18 refused correctly against v2's 16) and on invented causes (1/18
+against 0).
+
+**What `malformed_output` is.** In every `malformed_output` run of B (16) and B2 (26), Ultra called
+`submit_answer` with `draft_order` as a JSON-encoded string instead of an object. The answer schema
+rejects that, the repair call repeats it, and the run ends with no answer. This is a tool-protocol
+failure, not a reasoning failure, and no clock fixes it. Read outside the scorer, the last rejected
+submission names the right top-1 entity in 5 of B2's 22 labelled malformed runs (B: 1 of 15). These
+are diagnostics, not scores: by the unchanged scorer they are no answers. Even counted, 5/72 is
+0.069, below the 0.115 bar and below the 30B catalogue arm's 6/72.
+
+*What B2 does and does not decide.* It decides that the 120 s clock does not explain B: with a
+fair clock, Ultra at 8 steps still gives no right cause on this sample. It does not decide that
+Ultra cannot diagnose. Two limits it never fitted remain: it serialises `draft_order` wrongly in 26
+of 90 runs, and it fills the 2048-token cap in 22. *Falsifying experiment:* Ultra on the same
+sample with `max_tokens_per_call` raised until fewer than 10 % of runs hit it, and with
+`draft_order` accepted when it arrives as a JSON string that parses into a valid order. That second
+change is a harness change and would need its own approval. If top-1 then rises above 0.115, the
+model is still in question.
 
 ### A: does the 30B answer when it has the steps?
 
@@ -324,13 +365,15 @@ not shown it is useful. Usefulness still needs the 2B-A3 rule's 0.115, with labe
 **Model or budget?** The evidence supports neither as the explanation for top-1:
 
 - **Budget:** more budget removed the no-answers (42 → 9) and produced no right cause.
-- **Model:** a 550B model at the same budget gave no causes at all.
+- **Model:** a 550B model at the same budget gave no causes at all, and with a 600 s clock (B2)
+  it gave four causes, none right.
 
-The budget explains the no-answers only. B cannot clear the model, because its runs hit the
-per-call token and time limits. On this evidence, what holds top-1 at zero is the 30B's reasoning
+The budget explains the no-answers only. B2 removes the clock as an excuse for Ultra; what still
+stands between Ultra and a fair test is its `draft_order` serialisation and the per-call token cap.
+On this evidence, what holds top-1 at zero is the 30B's reasoning
 once it has the records. With the legacy prompt it refuses, or names the wrong kind of entity (a
 process or machine for a material-lot fault, a lot for a machine fault).
 
 What this does not prove: 30 notifications × 3 repeats at temperature 0 is a small, correlated
-sample. Neither experiment changed the prompt and the budget together. Ultra was not given a budget
-that fits it.
+sample. Neither experiment changed the prompt and the budget together. Ultra was given a fair
+clock but not a fair per-call token cap.
