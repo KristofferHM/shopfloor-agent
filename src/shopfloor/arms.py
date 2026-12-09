@@ -18,6 +18,13 @@ a full dev run only if, pooled over its three passes on the sample:
 
 If both arms pass, the one with the higher top-1 is selected; on a tie, the one with fewer refusals
 on labelled notifications; on a further tie, ``neutral``, the smaller change.
+
+Phase 2C's falsifier (:func:`falsifier_2c`, committed before the candidate-first arm ran) is
+separate: the arm clears it only if all three passes are valid, top-1 is above 0.139 (the 30B's
+best top-1 on this sample, "30B before"), and at least 95 % of its refusals name a record that
+exists (an arm with no refusals at all does not fail this condition). :func:`candidate_hits` and
+:func:`candidate_use` report how often the right entity was in the candidate list, and how often a
+chosen candidate came without a citation of the records the tool gave for it.
 """
 
 from __future__ import annotations
@@ -34,11 +41,15 @@ import sys
 from typing import Any
 
 from shopfloor.agent.splits import read_sample
+from shopfloor.candidates import candidate_causes
 from shopfloor.db import GROUND_TRUTH_FILENAME, PLANT_FILENAME
 from shopfloor.evaluate import Truth, pass_validity, record_ids, score
 from shopfloor.query import PlantQuery
 
 TOP1_BAR = 0.115
+TOP1_BAR_2C = 0.139
+NAMING_BAR_2C = 0.95
+CANDIDATE_TOOL = "candidate_causes"
 REFUSAL_ON_LABELLED_BAR = 0.20
 NO_ERP = {"requests": 0, "orders_written": 0}  # approval is not compared here
 _ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+")
@@ -302,6 +313,157 @@ def transition_table(t: Transitions) -> str:
     return "\n".join(lines)
 
 
+def falsifier_2c(arm: Pooled, repeats: int = 3) -> Verdict:
+    """Phase 2C's exit: top-1 above 0.139 with refusals naming a record at 0.95 or better."""
+    failed = []
+    if arm.passes != repeats or arm.passes_total != repeats:
+        failed.append(f"{arm.passes} of {repeats} passes valid")
+    top1 = arm.top1_rate
+    if top1 is None or not top1 > TOP1_BAR_2C:
+        failed.append(f"top-1 {_pct(top1)} is not above {TOP1_BAR_2C}")
+    naming = arm.rate(arm.refusals_naming_a_record, arm.refusals)
+    if naming is not None and not naming >= NAMING_BAR_2C:
+        failed.append(f"refusals naming a record {_pct(naming)} are below {NAMING_BAR_2C}")
+    return Verdict(arm.label, not failed, tuple(failed))
+
+
+@dataclass
+class CandidateHits:
+    """What the tool alone returns on the sample, before any model sees it."""
+
+    labelled: int = 0
+    in_list: int = 0
+    at_rank_1: int = 0
+    no_cause: int = 0
+    no_cause_out_of_limit: int = 0  # a no-cause notification with a tier-1 or tier-2 candidate
+    candidates: list[int] = field(default_factory=list)
+
+
+def candidate_hits(plant: PlantQuery, sample: Sequence[str], truth: Truth) -> CandidateHits:
+    out = CandidateHits()
+    for n in sample:
+        found = candidate_causes(plant, n)["candidates"]
+        out.candidates.append(len(found))
+        fault = truth.label[n]
+        if fault is None:
+            out.no_cause += 1
+            out.no_cause_out_of_limit += any(c["records"][0]["tier"] < 3 for c in found)
+            continue
+        entity = truth.entity[fault]
+        ranks = [c["rank"] for c in found if (c["entity_kind"], c["entity_id"]) == entity]
+        out.labelled += 1
+        out.in_list += bool(ranks)
+        out.at_rank_1 += ranks == [1]
+    return out
+
+
+@dataclass
+class CandidateUse:
+    """How the runs of one source used the candidate list they were given (valid passes only)."""
+
+    label: str
+    runs: int = 0
+    called: int = 0
+    labelled: int = 0
+    labelled_called: int = 0
+    right_in_seen_list: int = 0
+    chose_candidate: int = 0
+    chose_without_citing: int = 0
+    right_and_cited: int = 0
+    right_without_citing: int = 0
+    no_cause_chose_candidate: int = 0
+    tool_seconds: list[float] = field(default_factory=list)
+
+
+def _seen_candidates(run: Mapping[str, Any]) -> dict[tuple[str, str], set[str]]:
+    """Every candidate the run was shown, with the IDs the tool gave to cite for it."""
+    seen: dict[tuple[str, str], set[str]] = {}
+    for c in run["trace"]["tool_calls"]:
+        if c["name"] != CANDIDATE_TOOL or c["outcome"] != "ok":
+            continue
+        for cand in c["observation"]["result"]["candidates"]:
+            key = (cand["entity_kind"], cand["entity_id"])
+            seen.setdefault(key, set()).update(r["cite"] for r in cand["records"])
+    return seen
+
+
+def candidate_use(
+    label: str, result: Mapping[str, Any], sample: Sequence[str], truth: Truth
+) -> CandidateUse:
+    wanted = set(sample)
+    out = CandidateUse(label)
+    for runs in _valid_passes(result).values():
+        for r in runs["runs"]:
+            if r["notification_id"] not in wanted:
+                continue
+            out.runs += 1
+            calls = [c for c in r["trace"]["tool_calls"] if c["name"] == CANDIDATE_TOOL]
+            out.called += bool(calls)
+            out.tool_seconds += [c["seconds"] for c in calls if c["outcome"] == "ok"]
+            seen = _seen_candidates(r)
+            answer = r["answer"]
+            causes = (answer or {}).get("causes") or []
+            chosen = None
+            if answer is not None and answer["sufficient_data"] and causes:
+                chosen = (causes[0]["bucket"], causes[0]["entity_id"])
+            cited = set((answer or {}).get("evidence") or [])
+            fault = truth.label[r["notification_id"]]
+            if fault is None:
+                out.no_cause_chose_candidate += chosen in seen
+                continue
+            entity = truth.entity[fault]
+            out.labelled += 1
+            out.labelled_called += bool(calls)
+            out.right_in_seen_list += entity in seen
+            if chosen in seen:
+                out.chose_candidate += 1
+                supported = bool(cited & seen[chosen])  # type: ignore[index]
+                out.chose_without_citing += not supported
+                if chosen == entity:
+                    out.right_and_cited += supported
+                    out.right_without_citing += not supported
+    return out
+
+
+def candidate_report(hits: CandidateHits | None, uses: Sequence[CandidateUse]) -> str:
+    lines = []
+    if hits is not None:
+        lines += [
+            "The tool alone, on the sample:",
+            "",
+            f"- labelled notifications whose labelled entity is in the list: "
+            f"{_frac(hits.in_list, hits.labelled)}; "
+            f"at rank 1: {_frac(hits.at_rank_1, hits.labelled)}",
+            f"- no-cause notifications with an out-of-limit or near-limit candidate: "
+            f"{_frac(hits.no_cause_out_of_limit, hits.no_cause)}",
+            f"- candidates per notification: median {statistics.median(hits.candidates):g}, "
+            f"max {max(hits.candidates)}",
+            "",
+        ]
+    for u in uses:
+        secs = u.tool_seconds
+        lines += [
+            f"{u.label}:",
+            "",
+            f"- runs that called candidate_causes: {_frac(u.called, u.runs)}",
+            f"- labelled runs whose seen list held the labelled entity: "
+            f"{_frac(u.right_in_seen_list, u.labelled)}",
+            "- labelled runs that chose a candidate as top-1: "
+            f"{_frac(u.chose_candidate, u.labelled)}",
+            f"- of those, without citing a record the tool gave for it: "
+            f"{_frac(u.chose_without_citing, u.chose_candidate)}",
+            f"- top-1 right and cited: {u.right_and_cited}; top-1 right without citing: "
+            f"{u.right_without_citing}",
+            f"- no-cause runs that named a candidate as the cause: {u.no_cause_chose_candidate}",
+            "- tool seconds per call: "
+            + (
+                f"median {statistics.median(secs):.4f}, max {max(secs):.4f}" if secs else "no calls"
+            ),
+            "",
+        ]
+    return "\n".join(lines).rstrip()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m shopfloor.arms", description=__doc__)
     parser.add_argument("--sample", type=Path, required=True)
@@ -317,6 +479,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         help="before=after: pair the labelled runs of two --run labels",
     )
+    parser.add_argument(
+        "--falsifier", action="append", default=[], help="labels judged by the 2C falsifier"
+    )
+    parser.add_argument(
+        "--candidates", action="append", default=[], help="labels whose candidate use to report"
+    )
+    parser.add_argument(
+        "--candidate-hits", action="store_true", help="what the tool alone returns on the sample"
+    )
     args = parser.parse_args(argv)
 
     sample = read_sample(args.sample)
@@ -331,6 +502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = json.loads((Path(directory) / "result.json").read_text(encoding="utf-8"))
             results[label] = result
             sources.append(pool(label, result, sample, truth, known, plant))
+        hits = candidate_hits(plant, sample, truth) if args.candidate_hits else None
     finally:
         plant.close()
     by_label = {s.label: s for s in sources}
@@ -345,6 +517,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         chosen = select(verdicts, by_label)
         print(f"- selected: {chosen or 'none'}")
+    for label in args.falsifier:
+        v = falsifier_2c(by_label[label])
+        print()
+        print(
+            f"- 2C falsifier, {v.label}: {'cleared' if v.passes else 'not cleared'}"
+            + ("" if v.passes else ": " + "; ".join(v.reasons))
+        )
+    if hits is not None or args.candidates:
+        print()
+        uses = [candidate_use(a, results[a], sample, truth) for a in args.candidates]
+        print(candidate_report(hits, uses))
     for spec in args.transition:
         b, _, a = spec.partition("=")
         print()

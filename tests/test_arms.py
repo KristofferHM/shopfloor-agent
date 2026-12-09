@@ -7,8 +7,13 @@ from typing import Any
 
 import pytest
 
+from shopfloor.agent.splits import read_sample
 from shopfloor.arms import (
     Pooled,
+    candidate_hits,
+    candidate_report,
+    candidate_use,
+    falsifier_2c,
     names_a_record,
     outcome,
     pool,
@@ -190,3 +195,69 @@ def test_transitions_pair_runs_by_pass_and_notification(dataset: tuple[Path, Pat
     table = transition_table(t)
     assert "| no answer | 1 | 0 | 1 | 1 | 3 |" in table
     assert "no answer -> cause, top-1 wrong: 1 runs, median 15, max 15" in table
+
+
+# -- Phase 2C -------------------------------------------------------------------------------------
+
+
+def test_the_2c_falsifier_needs_top1_above_0_139_and_named_refusals() -> None:
+    clears = arm("cf", top1=11, refusals=20, refusals_naming_a_record=19)  # 0.153, 0.95
+    assert falsifier_2c(clears).passes
+    assert not falsifier_2c(arm("cf", top1=10)).passes  # 10/72 = 0.1389 is the bar, not above it
+    v = falsifier_2c(arm("cf", top1=11, refusals=20, refusals_naming_a_record=18))
+    assert not v.passes and "refusals naming a record 0.900" in v.reasons[0]
+    assert falsifier_2c(arm("cf", top1=11, refusals=0)).passes  # no refusal to name anything
+    assert not falsifier_2c(arm("cf", top1=30, passes=2)).passes
+
+
+def test_candidate_hits_on_the_committed_sample(dataset: tuple[Path, Path]) -> None:
+    truth = Truth.load(dataset[1])
+    sample = read_sample(Path("eval/samples/dev-arms-30.txt"))
+    plant = PlantQuery.open(dataset[0])
+    try:
+        hits = candidate_hits(plant, sample, truth)
+    finally:
+        plant.close()
+    assert (hits.labelled, hits.no_cause) == (24, 6)
+    assert hits.in_list >= hits.at_rank_1
+    assert max(hits.candidates) <= 8
+
+
+def test_candidate_use_counts_a_choice_without_its_records(dataset: tuple[Path, Path]) -> None:
+    truth = Truth.load(dataset[1])
+    labelled = sorted(n for n, f in truth.label.items() if f is not None)[:2]
+    no_cause = sorted(n for n, f in truth.label.items() if f is None)[0]
+    entity = truth.entity[truth.label[labelled[0]]]  # type: ignore[index]
+    listed = {
+        "candidates": [
+            {"entity_kind": entity[0], "entity_id": entity[1], "records": [{"cite": "SPEC-1"}]},
+            {"entity_kind": "equipment", "entity_id": "MX-01", "records": [{"cite": "ML-1"}]},
+        ]
+    }
+    call = {
+        "name": "candidate_causes",
+        "outcome": "ok",
+        "seconds": 0.01,
+        "observation": {"ok": True, "result": listed},
+    }
+
+    def answer(e: tuple[str, str], cites: list[str]) -> dict[str, Any]:
+        cause = {"bucket": e[0], "entity_id": e[1], "hypothesis": "h"}
+        return {"sufficient_data": True, "causes": [cause], "evidence": cites}
+
+    def run(nid: str, a: Any, calls: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"notification_id": nid, "answer": a, "trace": {"tool_calls": calls}}
+
+    runs = [
+        run(labelled[0], answer(entity, ["SPEC-1"]), [call]),  # right, cited
+        run(labelled[1], answer(entity, ["GP-1"]), [call]),  # a candidate, not its record
+        run(no_cause, answer(("equipment", "MX-01"), []), [call]),  # guessed from the list
+    ]
+    result = {"passes": [{"repeat": 1, "valid": True, "runs": runs}]}
+    u = candidate_use("cf", result, [*labelled, no_cause], truth)
+    assert (u.runs, u.called, u.labelled, u.right_in_seen_list) == (3, 3, 2, 2)
+    assert (u.chose_candidate, u.chose_without_citing) == (2, 1)
+    assert (u.right_and_cited, u.no_cause_chose_candidate) == (1, 1)
+    assert u.tool_seconds == [0.01, 0.01, 0.01]
+    report = candidate_report(None, [u])
+    assert "of those, without citing a record the tool gave for it: 1/2 (0.500)" in report

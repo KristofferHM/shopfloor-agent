@@ -377,3 +377,88 @@ process or machine for a material-lot fault, a lot for a machine fault).
 What this does not prove: 30 notifications × 3 repeats at temperature 0 is a small, correlated
 sample. Neither experiment changed the prompt and the budget together. Ultra was given a fair
 clock but not a fair per-call token cap.
+
+## Phase 2C: candidate-first framing
+
+The question: if the agent does not have to construct a cause from nothing, and only has to choose
+among candidates the plant's records already suggest, does top-1 rise above 0.139?
+
+### The tool (`0718f2a`)
+
+`candidate_causes(notification_id)`, an MCP read tool, documented in `docs/DATA-MODEL.md`:
+
+- **Scope:** the notified lot, its ancestors up to five hops, and the machines that ran a process
+  step on them.
+- **What counts as an anomaly:**
+  - tier 1: a certificate value outside incoming spec, a test result outside spec, or a
+    maintenance measurement above its limit;
+  - tier 2: a test result within 10 % of a spec limit;
+  - tier 3: any other maintenance entry in the window.
+- **Ranking:** by tier, then earliest record.
+- **Bound:** at most 8 candidates, each with 1 to 3 records.
+- **What each record says:** the measured value and the limit it was checked against, with a real
+  ID to cite. It never states a cause.
+- **Ground-truth separation:** the tool reads plant tables only. Tests fail if its module imports
+  or names anything on the ground-truth side, or reads a table that is not a plant table. Another
+  test runs it on a plant file with no ground-truth file beside it.
+  - A mutation check confirmed the guards trip: adding an evaluation import fails two tests, and
+    adding a read of `notification_label` fails a third.
+- **Who is offered it:** only `candidate-first`. The earlier variants keep their exact tool list,
+  and a test checks that their prompt and nudge bytes match the hashes their committed runs
+  recorded.
+
+**The gate, before any model run.**
+`python -m shopfloor.arms --sample eval/samples/dev-arms-30.txt --run ... --candidate-hits`, at
+`0718f2a`:
+
+- labelled notifications whose labelled entity is in the list: **24/24**, at rank 1: **24/24**;
+- no-cause notifications with an out-of-limit or near-limit candidate: 0/6. Their candidates are
+  maintenance entries only.
+- candidates per notification: median 3.5, max 7. The tool's own time is 5 ms median and 12 ms
+  max, measured outside the protocol.
+
+The tool surfaces the labelled entity, so the arm runs. But two facts change what the arm can show:
+
+- **On this sample, rank 1 is the answer every time.** The generator clips baseline noise inside
+  every specification (see `src/shopfloor/faults.py`), so on the dev faults an out-of-limit record
+  exists only where a fault was injected. A model that copied rank 1 would score 24/24. The count
+  that tells framing apart from copying is therefore "chose a candidate without citing a record the
+  tool gave for it". It is reported for every run.
+- **The tool adds information as well as framing.** No earlier tool returned certificate values or
+  maintenance logs: `lot_genealogy` and `tests_for_lot` never show them. Three of the four dev
+  faults (F01, F04, F06) are visible only in a certificate value, and one (F03) only in a
+  maintenance measurement. A rise in top-1 would therefore measure access to those records plus the
+  framing, not the framing alone.
+
+### The arm
+
+`--prompt-variant candidate-first`: the neutral prompt and nudge, with this inserted before the
+stopping rule. The model is told:
+
+- to start with `candidate_causes`, and what it ranks;
+- that a candidate is not a cause until a record supports it;
+- to verify on the chain with `lot_genealogy` and `tests_for_lot`;
+- to cite the records' IDs;
+- to refuse, naming the missing record, if no candidate is supported.
+
+Everything else is unchanged from the catalogue arm: 8 steps, 12 tool calls, 2048 tokens per call,
+120 s, temperature 0, `submit_answer`, the duplicate guard and the nudge. Model
+`nvidia/nemotron-3.5-lightning-30b-a3b`, 3 repeats, the unchanged sample, into
+`out/eval/arms/candidate-first/`.
+
+### The falsifier (committed before the arm ran)
+
+`shopfloor.arms.falsifier_2c`. The arm clears Phase 2C only if, pooled over its passes on the
+sample:
+
+1. all three passes are valid;
+2. top-1 is **above 0.139**: the best top-1 any committed run reached on this sample, "30B before",
+   10/72 = 0.1389, does not clear it;
+3. at least **95 %** of its refusals name a record that exists. An arm with no refusals does not
+   fail this condition.
+
+If it clears, framing (with record access) is a lever and Phase 4 is measured against it. If it
+does not, framing is not the lever, and Phase 4 is the remaining path (`docs/ROADMAP.md`).
+
+Ultra runs on this arm only if the 30B lands close to the bar. Close means a top-1 within 0.03 of
+0.139 on either side. Decided here, before the run.
