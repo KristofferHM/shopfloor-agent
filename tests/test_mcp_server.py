@@ -30,6 +30,7 @@ REQUIRED_ARGS = {
     "defect_catalogue": [],
     "inventory": [],
     "find_lots": [],
+    "candidate_causes": ["notification_id"],
 }
 
 
@@ -195,6 +196,7 @@ DOCUMENTED_TOOLS = {
     "defect_catalogue",
     "inventory",
     "find_lots",
+    "candidate_causes",  # Phase 2C, docs/ROADMAP.md
     "erp.create_order",
 }
 

@@ -68,3 +68,29 @@ products).
 
 Injected faults in Phase 1 use these causes so every labelled notification has a findable chain in the
 data. Some notifications deliberately have none.
+
+## Derived read: `candidate_causes` (Phase 2C)
+
+`candidate_causes(notification_id)` is an MCP read tool computed from the plant tables only:
+`notification`, `material_lot`, `genealogy`, `process_step`, `certificate_value`, `specification`,
+`test_result` and `maintenance_log`. The code (`src/shopfloor/candidates.py`) imports nothing but
+the read layer and names no ground-truth table; `tests/test_candidates.py` fails if that changes,
+and runs it against a plant file with no ground-truth file beside it.
+
+- **Scope:** the notified lot and its ancestors up to five genealogy hops, and the machines that
+  ran a process step on them.
+- **Window:** a lot's own records; tests on or before the notification's `reported_at`; a
+  machine's maintenance from 31 days before its first step on the chain up to `reported_at`.
+- **Anomalies:** tier 1, a certificate value outside its material's incoming specification, a test
+  result outside its specification, or a maintenance measurement above `limit_max`; tier 2, a test
+  result within 10 % of a specification limit (of the range when both limits exist); tier 3, any
+  other maintenance entry in the window. Process-parameter excursions are not among them.
+- **Rank and bound:** best tier, then earliest record, then ID; at most 8 candidates with 1 to 3
+  records each, `truncated` when there were more.
+- **Output:** for each candidate its kind (`material_lot` or `equipment`), ID and records, each
+  record as data (value, unit, limit, relation such as `above_max`) with the ID to cite: a test's
+  `result_id`, a maintenance entry's `log_id`, or for a certificate value, which has no ID of its
+  own, the `spec_id` it breaks. Never a cause, fault or hypothesis.
+
+Only the `candidate-first` prompt variant is offered the tool; every earlier variant sees the tool
+list it had before.

@@ -258,9 +258,13 @@ async def advertised_tools(session: ToolSession) -> list[dict[str, Any]]:
 
 SUBMIT_TOOL = "submit_answer"
 SUBMIT_DESCRIPTION = "Submit the final triage answer. This ends the run."
-PROMPT_VARIANTS = ("legacy", "neutral", "catalogue")
+PROMPT_VARIANTS = ("legacy", "neutral", "catalogue", "candidate-first")
 """``legacy`` is the P2B-A2 prompt, kept so that run stays reproducible. ``neutral`` changes only
-the budget nudge. ``catalogue`` is ``neutral`` plus :data:`CATALOGUE_PREAMBLE`."""
+the budget nudge. ``catalogue`` is ``neutral`` plus :data:`CATALOGUE_PREAMBLE`.
+``candidate-first`` is ``neutral`` plus :data:`CANDIDATE_PREAMBLE`, and it is the only variant
+offered the :data:`CANDIDATE_TOOL`: every other variant sees exactly the tool list it saw before."""
+CANDIDATE_TOOL = "candidate_causes"
+CANDIDATE_VARIANT = "candidate-first"
 DEFAULT_PROMPT_VARIANT = "neutral"
 
 LEGACY_NUDGE = (
@@ -271,7 +275,12 @@ NEUTRAL_NUDGE = (
     "Two steps remain. Conclude with the cause the records best support, or refuse only if a "
     "required record is missing, and name that record."
 )
-NUDGES = {"legacy": LEGACY_NUDGE, "neutral": NEUTRAL_NUDGE, "catalogue": NEUTRAL_NUDGE}
+NUDGES = {
+    "legacy": LEGACY_NUDGE,
+    "neutral": NEUTRAL_NUDGE,
+    "catalogue": NEUTRAL_NUDGE,
+    "candidate-first": NEUTRAL_NUDGE,
+}
 
 CATALOGUE_PREAMBLE = """\
 Before you search, fix the hypothesis space. Call defect_catalogue and decide which catalogue \
@@ -279,6 +288,17 @@ defect the notification describes. The cause must be one of the typical_causes l
 defect: choose the one the records point to, then find the lot or machine that carries it and \
 cite the records that show it. "No findable cause" is not one of the typical causes; reach it \
 only by submitting sufficient_data false with insufficient_reason naming the missing record.
+
+"""
+CANDIDATE_PREAMBLE = """\
+Start with candidate_causes for this notification. It lists the lots and machines on the notified \
+lot's chain whose records show an anomaly: a certificate value outside its incoming \
+specification, a test result outside or near its specification, or a maintenance entry in the \
+window. It ranks them by those records. A candidate is not a cause until a record supports it: \
+before you name one, check it on the notified lot's chain with lot_genealogy and tests_for_lot, \
+and cite in evidence the IDs of the records that support it (the cite field of its records). If \
+no candidate is supported by its records, submit sufficient_data false with insufficient_reason \
+naming the record that is missing.
 
 """
 CONCLUDE = (
@@ -336,10 +356,19 @@ def system_prompt(variant: str = DEFAULT_PROMPT_VARIANT) -> str:
     if variant not in PROMPT_VARIANTS:
         raise ValueError(f"unknown prompt variant {variant!r}; one of {PROMPT_VARIANTS}")
     text = SYSTEM_PROMPT.format(schema=json.dumps(ANSWER_SCHEMA))
-    if variant == "catalogue":
+    preamble = {"catalogue": CATALOGUE_PREAMBLE, CANDIDATE_VARIANT: CANDIDATE_PREAMBLE}
+    if variant in preamble:
         anchor = "When to stop:"
-        text = text.replace(anchor, CATALOGUE_PREAMBLE + anchor, 1)
+        text = text.replace(anchor, preamble[variant] + anchor, 1)
     return text
+
+
+def offered_tools(mcp_tools: list[dict[str, Any]], variant: str) -> list[dict[str, Any]]:
+    """The server's tools a variant is shown: all of them for ``candidate-first``, and for every
+    other variant all but :data:`CANDIDATE_TOOL`, so earlier arms keep their exact tool list."""
+    if variant == CANDIDATE_VARIANT:
+        return mcp_tools
+    return [t for t in mcp_tools if t["function"]["name"] != CANDIDATE_TOOL]
 
 
 def _text(result: Any) -> str:
@@ -497,7 +526,7 @@ async def run_agent(
     """Triage one notification. Never raises for anything the model or a tool does."""
     prompt, nudge = system_prompt(prompt_variant), NUDGES[prompt_variant]
     run = _Run(notification, provider, session, plant, clock)
-    mcp_tools = await advertised_tools(session)
+    mcp_tools = offered_tools(await advertised_tools(session), prompt_variant)
     known = {t["function"]["name"] for t in mcp_tools}
     tools = [*mcp_tools, submit_tool()]
     trace = Trace(

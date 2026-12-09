@@ -32,7 +32,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from shopfloor import query
+from shopfloor import candidates, query
 from shopfloor.erp.client import OrdersClient
 from shopfloor.erp.decisions import AGENT_IDENTITY
 from shopfloor.query import PlantQuery, QueryError
@@ -45,6 +45,7 @@ READ_TOOL_NAMES: tuple[str, ...] = (
     "defect_catalogue",
     "inventory",
     "find_lots",
+    "candidate_causes",
 )
 WRITE_TOOL_NAMES: tuple[str, ...] = ("erp.create_order",)
 TOOL_NAMES: tuple[str, ...] = READ_TOOL_NAMES + WRITE_TOOL_NAMES
@@ -232,6 +233,33 @@ def build_server(plant: PlantQuery, erp: OrdersClient) -> MCPServer:
         ] = None,
     ) -> dict[str, Any]:
         return plant.find_lots(material_id, site_code, created_after, status)
+
+    @server.tool(
+        name="candidate_causes",
+        annotations=READ_ONLY,
+        description=(
+            "For one notification, list the lots and machines on the notified lot's chain (the "
+            "lot and its ancestors, and the machines that processed them) whose records show an "
+            "anomaly: a certificate value outside its incoming specification, a test result "
+            f"outside its specification or within {candidates.NEAR_LIMIT_SHARE:.0%} of a limit, "
+            "a maintenance measurement above its limit, or another maintenance entry in the "
+            "window. Each candidate carries its records as data (what was measured, against "
+            "which limit) and the ID to cite for each. Ranked by the most out-of-limit record, "
+            f"then the earliest. At most {candidates.MAX_CANDIDATES} candidates and "
+            f"{candidates.MAX_RECORDS_PER_CANDIDATE} records each. A candidate is not a cause."
+        ),
+    )
+    @_reads
+    def candidate_causes(
+        notification_id: Annotated[
+            str,
+            Field(
+                description="Exact notification ID, e.g. QN-00016.",
+                pattern=r"^QN-\d{5}$",
+            ),
+        ],
+    ) -> dict[str, Any]:
+        return candidates.candidate_causes(plant, notification_id)
 
     @server.tool(
         name="erp.create_order",

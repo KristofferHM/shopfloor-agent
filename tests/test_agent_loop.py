@@ -7,6 +7,7 @@ every request, so "never reaches the ERP" is measured, not assumed.
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 import json
 from pathlib import Path
 import secrets
@@ -19,6 +20,7 @@ import pytest
 
 from shopfloor.agent.loop import (
     ANSWER_SCHEMA,
+    CANDIDATE_PREAMBLE,
     CATALOGUE_PREAMBLE,
     CONCLUDE,
     DEFAULT_BUDGET,
@@ -176,8 +178,53 @@ def observations(result: RunResult) -> list[dict[str, Any]]:
 # -- the tool list --------------------------------------------------------------------------------
 
 
+PRE_2C_TOOLS = [
+    "lot_genealogy",
+    "tests_for_lot",
+    "sibling_lots",
+    "defect_catalogue",
+    "inventory",
+    "find_lots",
+    "erp.create_order",
+]
+
+
+@pytest.mark.parametrize("variant", ["legacy", "neutral", "catalogue"])
+def test_earlier_variants_see_exactly_the_tool_list_they_saw_before_2c(
+    h: Harness, variant: str
+) -> None:
+    result, provider = h.run([{"final": DIAGNOSIS}], prompt_variant=variant)
+    assert result.trace.tools == [*PRE_2C_TOOLS, SUBMIT_TOOL]
+    assert provider.calls[0]["tools"] == [*PRE_2C_TOOLS, SUBMIT_TOOL]
+    sent = {s["function"]["name"]: s["function"] for s in provider.calls[0]["tool_specs"]}
+    for t in h.server_tools():
+        if t.name in PRE_2C_TOOLS:
+            assert (sent[t.name]["description"], sent[t.name]["parameters"]) == (
+                t.description,
+                t.input_schema,
+            )
+
+
+def test_an_earlier_variant_calling_candidate_causes_gets_unknown_tool(h: Harness) -> None:
+    call = {"name": "candidate_causes", "arguments": {"notification_id": "QN-00001"}}
+    result, _ = h.run([{"tool_calls": [call]}, {"final": DIAGNOSIS}], prompt_variant="neutral")
+    (record,) = result.trace.tool_calls
+    assert (record["outcome"], record["forwarded"]) == ("unknown_tool", False)
+
+
+def test_the_candidate_variant_calls_candidate_causes_through_the_server(h: Harness) -> None:
+    call = {"name": "candidate_causes", "arguments": {"notification_id": "QN-00141"}}
+    result, _ = h.run(
+        [{"tool_calls": [call]}, {"final": DIAGNOSIS}], prompt_variant="candidate-first"
+    )
+    (record,) = result.trace.tool_calls
+    assert (record["outcome"], record["forwarded"]) == ("ok", True)
+    listed = record["observation"]["result"]
+    assert listed["notification_id"] == "QN-00141" and len(listed["candidates"]) <= 8
+
+
 def test_advertised_tools_are_the_servers_tools_plus_submit_answer(h: Harness) -> None:
-    result, provider = h.run([{"final": DIAGNOSIS}])
+    result, provider = h.run([{"final": DIAGNOSIS}], prompt_variant="candidate-first")
     server = h.server_tools()
     assert result.trace.tools == [t.name for t in server] + [SUBMIT_TOOL]
     assert provider.calls[0]["tools"] == [t.name for t in server] + [SUBMIT_TOOL]
@@ -609,6 +656,38 @@ def test_only_the_catalogue_variant_carries_the_catalogue_preamble() -> None:
     assert catalogue.index(CATALOGUE_PREAMBLE) < catalogue.index("When to stop:")
     assert "typical_causes" in CATALOGUE_PREAMBLE
     assert '"No findable cause" is not one of the typical causes' in CATALOGUE_PREAMBLE
+
+
+# The hashes the committed 2B runs recorded in their config (out/eval/arms/*/result.json).
+COMMITTED_PROMPT_SHA256 = {
+    "legacy": "9dbdb189b10be83b802d1dc7ebc9163b50adc3a2b02d4fc02d8187877cd35de9",
+    "neutral": "9dbdb189b10be83b802d1dc7ebc9163b50adc3a2b02d4fc02d8187877cd35de9",
+    "catalogue": "28cf7727010302de0c231b08af328145da0d5e3b15f3afe75852196d5e55ad32",
+}
+COMMITTED_NUDGE_SHA256 = {
+    "legacy": "ea986168802185179e001ae827607d4f4b541d64a0d398345fe8a076d3577d94",
+    "neutral": "c0eb428f4bd2e18bbdb0877a66fafc162a12f59158d9be2d64af317b67cdca9e",
+    "catalogue": "c0eb428f4bd2e18bbdb0877a66fafc162a12f59158d9be2d64af317b67cdca9e",
+}
+
+
+@pytest.mark.parametrize("variant", ["legacy", "neutral", "catalogue"])
+def test_earlier_variants_are_byte_identical_to_their_committed_runs(variant: str) -> None:
+    sha = lambda s: hashlib.sha256(s.encode()).hexdigest()  # noqa: E731
+    assert sha(system_prompt(variant)) == COMMITTED_PROMPT_SHA256[variant]
+    assert sha(NUDGES[variant]) == COMMITTED_NUDGE_SHA256[variant]
+
+
+def test_only_the_candidate_variant_carries_the_candidate_preamble() -> None:
+    neutral, candidate = system_prompt("neutral"), system_prompt("candidate-first")
+    assert candidate == neutral.replace("When to stop:", CANDIDATE_PREAMBLE + "When to stop:")
+    assert NUDGES["candidate-first"] == NEUTRAL_NUDGE
+    for variant in ("legacy", "neutral", "catalogue"):
+        assert CANDIDATE_PREAMBLE not in system_prompt(variant)
+        assert "candidate_causes" not in system_prompt(variant)
+    assert "A candidate is not a cause until a record supports it" in CANDIDATE_PREAMBLE
+    assert "lot_genealogy and tests_for_lot" in CANDIDATE_PREAMBLE
+    assert CATALOGUE_PREAMBLE not in candidate
 
 
 def test_no_prompt_names_a_ground_truth_fault() -> None:
